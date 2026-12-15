@@ -2,7 +2,7 @@ import { Router, Response, NextFunction } from 'express';
 import type { MovementType, MovementStatus, ItemStatus } from '@prisma/client';
 import prisma from '../utils/prisma';
 import { AuthRequest, canAccessDepartment } from '../middleware/auth';
-import { logAudit } from '../utils/audit';
+import { logAudit, getRequestMeta } from '../utils/audit';
 import { csvToJson, jsonToCsv } from '../utils/csv';
 import { generateStockId, generateMovementNo, generateSku } from '../utils/idGenerator';
 
@@ -999,7 +999,6 @@ router.post('/import/csv', async (req: AuthRequest, res: Response, next: NextFun
     const rows = csvToJson<Record<string, string>>(req.body.csv);
     const created = [];
     const errors = [];
-    const { generateMovementNo } = await import('../utils/idGenerator.js');
 
     for (let i = 0; i < rows.length; i++) {
       try {
@@ -1020,10 +1019,12 @@ router.post('/import/csv', async (req: AuthRequest, res: Response, next: NextFun
 
         await logAudit({
           userId: req.userId,
-          action: 'STOCK_IN',
+          action: movement.movementType.toUpperCase(),
           entityType: 'stock_movement',
           entityId: movement.id,
-          changes: { movementType: movement.movementType },
+          newValues: { movementNo: movement.movementNo, movementType: movement.movementType, status: movement.status },
+          ...getRequestMeta(req),
+          strict: true,
         });
       } catch (err: unknown) {
         errors.push({ row: i + 1, error: err instanceof Error ? err.message : String(err) });

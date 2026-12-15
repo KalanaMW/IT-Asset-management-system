@@ -1,7 +1,7 @@
 import { Router, Response, NextFunction } from 'express';
 import prisma from '../utils/prisma';
 import { AuthRequest } from '../middleware/auth';
-import { logAudit } from '../utils/audit';
+import { logAudit, getRequestMeta } from '../utils/audit';
 import { listRequests } from '../utils/routeHelpers';
 
 const router = Router();
@@ -12,19 +12,34 @@ async function autoApproveExpired() {
   const now = new Date();
   const expired = await prisma.importRequest.findMany({
     where: { status: 'pending', expiresAt: { lte: now } },
-    select: { id: true, productIds: true },
+    select: { id: true, productIds: true, departmentId: true },
   });
   if (expired.length === 0) return;
   const allProductIds = expired.flatMap(r => r.productIds);
-  if (allProductIds.length > 0) {
-    await prisma.product.updateMany({
-      where: { id: { in: allProductIds } },
-      data: { pendingApproval: false },
+  await prisma.$transaction(async (tx) => {
+    if (allProductIds.length > 0) {
+      await tx.product.updateMany({
+        where: { id: { in: allProductIds } },
+        data: { pendingApproval: false },
+      });
+    }
+    await tx.importRequest.updateMany({
+      where: { id: { in: expired.map(r => r.id) } },
+      data: { status: 'approved', reviewedAt: now, notes: 'Auto-approved after 30 days' },
     });
-  }
-  await prisma.importRequest.updateMany({
-    where: { id: { in: expired.map(r => r.id) } },
-    data: { status: 'approved', reviewedAt: now, notes: 'Auto-approved after 30 days' },
+    for (const item of expired) {
+      await logAudit({
+        userId: null,
+        actorRole: 'system',
+        departmentId: item.departmentId ?? null,
+        action: 'IMPORT_AUTO_APPROVE',
+        entityType: 'import_request',
+        entityId: item.id,
+        oldValues: { status: 'pending' },
+        newValues: { status: 'approved', productCount: item.productIds.length, notes: 'Auto-approved after 30 days' },
+        strict: true,
+      }, tx);
+    }
   });
 }
 
@@ -90,20 +105,35 @@ router.patch('/:id/approve', async (req: AuthRequest, res: Response, next: NextF
       return res.status(400).json({ error: `Request is already ${request.status}` });
     }
 
-    // Make imported products visible in the main app
-    if (request.productIds.length > 0) {
-      await prisma.product.updateMany({
-        where: { id: { in: request.productIds } },
-        data: { pendingApproval: false },
-      });
-    }
+    const updated = await prisma.$transaction(async (tx) => {
+      // Make imported products visible in the main app
+      if (request.productIds.length > 0) {
+        await tx.product.updateMany({
+          where: { id: { in: request.productIds } },
+          data: { pendingApproval: false },
+        });
+      }
 
-    const updated = await prisma.importRequest.update({
-      where: { id: req.params.id },
-      data: { status: 'approved', reviewedBy: req.userId, reviewedAt: new Date() },
+      const reviewed = await tx.importRequest.update({
+        where: { id: req.params.id },
+        data: { status: 'approved', reviewedBy: req.userId, reviewedAt: new Date() },
+      });
+
+      await logAudit({
+        userId: req.userId,
+        action: 'APPROVE',
+        entityType: 'import_request',
+        entityId: req.params.id,
+        oldValues: { status: request.status },
+        newValues: { status: 'approved', productCount: request.productIds.length },
+        ...getRequestMeta(req),
+        departmentId: request.departmentId ?? req.departmentId ?? null,
+        strict: true,
+      }, tx);
+
+      return reviewed;
     });
 
-    await logAudit({ userId: req.userId, action: 'APPROVE', entityType: 'import_request', entityId: req.params.id, changes: { productCount: request.productIds.length } });
     res.json(updated);
   } catch (error) {
     next(error);
@@ -149,9 +179,20 @@ router.patch('/:id/reject', async (req: AuthRequest, res: Response, next: NextFu
           notes: reason || null,
         },
       });
+
+      await logAudit({
+        userId: req.userId,
+        action: 'REJECT',
+        entityType: 'import_request',
+        entityId: req.params.id,
+        oldValues: { status: request.status },
+        newValues: { status: 'rejected', deletedProductCount: productIds.length, reason: reason || null },
+        ...getRequestMeta(req),
+        departmentId: request.departmentId ?? req.departmentId ?? null,
+        strict: true,
+      }, tx);
     });
 
-    await logAudit({ userId: req.userId, action: 'REJECT', entityType: 'import_request', entityId: req.params.id, changes: { deletedProductCount: productIds.length, reason } });
     res.json({ message: `Rejected and deleted ${productIds.length} products` });
   } catch (error) {
     next(error);

@@ -1,6 +1,7 @@
 import { Router, Response, NextFunction } from 'express';
 import prisma from '../utils/prisma';
 import { authMiddleware, AuthRequest } from '../middleware/auth';
+import { logAudit, getRequestMeta } from '../utils/audit';
 
 const router = Router();
 
@@ -134,7 +135,26 @@ router.patch('/:id', authMiddleware, async (req: AuthRequest, res: Response, nex
     }
 
     const updates = buildUserUpdates(req.body, req.params.id, req.userId!, req.userRole, departmentIds, existing);
-    const user = await prisma.user.update({ where: { id: req.params.id }, data: updates, select: USER_SELECT });
+    const user = await prisma.$transaction(async (tx) => {
+      const updated = await tx.user.update({ where: { id: req.params.id }, data: updates, select: USER_SELECT });
+      await logAudit({
+        userId: req.userId,
+        action: 'USER_UPDATE',
+        entityType: 'user',
+        entityId: existing.id,
+        oldValues: {
+          name: existing.name,
+          email: existing.email,
+          role: existing.role,
+          departmentId: existing.departmentId,
+        },
+        newValues: updates,
+        ...getRequestMeta(req),
+        departmentId: existing.departmentId ?? req.departmentId ?? null,
+        strict: true,
+      }, tx);
+      return updated;
+    });
     res.json(user);
   } catch (error: any) {
     if (error.status) return res.status(error.status).json({ error: error.message });
@@ -165,7 +185,24 @@ router.delete('/:id', authMiddleware, async (req: AuthRequest, res: Response, ne
       return res.status(403).json({ error: 'Access denied' });
     }
 
-    await prisma.user.delete({ where: { id: req.params.id } });
+    await prisma.$transaction(async (tx) => {
+      await tx.user.delete({ where: { id: req.params.id } });
+      await logAudit({
+        userId: req.userId,
+        action: 'USER_DELETE',
+        entityType: 'user',
+        entityId: target.id,
+        oldValues: {
+          name: target.name,
+          email: target.email,
+          role: target.role,
+          departmentId: target.departmentId,
+        },
+        ...getRequestMeta(req),
+        departmentId: target.departmentId ?? req.departmentId ?? null,
+        strict: true,
+      }, tx);
+    });
     res.json({ message: 'User deleted' });
   } catch (error) {
     next(error);

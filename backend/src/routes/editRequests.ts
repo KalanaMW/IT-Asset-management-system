@@ -2,6 +2,7 @@ import { Router, Response, NextFunction } from 'express';
 import prisma from '../utils/prisma';
 import { authMiddleware, AuthRequest, adminMiddleware } from '../middleware/auth';
 import { listRequests } from '../utils/routeHelpers';
+import { logAudit, getRequestMeta } from '../utils/audit';
 
 const router = Router();
 
@@ -41,18 +42,33 @@ router.post('/', authMiddleware, async (req: AuthRequest, res: Response, next: N
       return res.status(404).json({ error: 'Product not found' });
     }
 
-    const editRequest = await prisma.editRequest.create({
-      data: {
-        productId,
-        requestedBy: req.userId!,
-        proposedChanges,
-        reason: reason || null,
-        status: 'pending',
-      },
-      include: {
-        product: { select: { id: true, name: true, sku: true } },
-        requester: { select: { id: true, name: true, email: true } },
-      },
+    const editRequest = await prisma.$transaction(async (tx) => {
+      const created = await tx.editRequest.create({
+        data: {
+          productId,
+          requestedBy: req.userId!,
+          proposedChanges,
+          reason: reason || null,
+          status: 'pending',
+        },
+        include: {
+          product: { select: { id: true, name: true, sku: true } },
+          requester: { select: { id: true, name: true, email: true } },
+        },
+      });
+
+      await logAudit({
+        userId: req.userId,
+        action: 'EDIT_REQUEST_CREATE',
+        entityType: 'edit_request',
+        entityId: created.id,
+        newValues: { productId, proposedChanges, reason: reason || null },
+        ...getRequestMeta(req),
+        departmentId: product.departmentId ?? req.departmentId ?? null,
+        strict: true,
+      }, tx);
+
+      return created;
     });
 
     res.status(201).json(editRequest);
@@ -88,20 +104,43 @@ router.patch('/:id/approve', authMiddleware, adminMiddleware, async (req: AuthRe
     }
 
     const safeChanges = buildSafeChanges(editRequest.proposedChanges as Record<string, any>);
+    const existingProduct = await prisma.product.findUnique({ where: { id: editRequest.productId } });
+    const oldSnapshot: Record<string, unknown> = {};
+    if (existingProduct) {
+      for (const key of Object.keys(safeChanges)) {
+        oldSnapshot[key] = (existingProduct as Record<string, unknown>)[key];
+      }
+    }
 
-    await prisma.product.update({
-      where: { id: editRequest.productId },
-      data: safeChanges,
-    });
+    const updated = await prisma.$transaction(async (tx) => {
+      await tx.product.update({
+        where: { id: editRequest.productId },
+        data: safeChanges,
+      });
 
-    const updated = await prisma.editRequest.update({
-      where: { id: req.params.id },
-      data: { status: 'approved', reviewedBy: req.userId, reviewedAt: new Date() },
-      include: {
-        product: { select: { id: true, name: true, sku: true } },
-        requester: { select: { id: true, name: true, email: true } },
-        reviewer: { select: { id: true, name: true, email: true } },
-      },
+      const reviewed = await tx.editRequest.update({
+        where: { id: req.params.id },
+        data: { status: 'approved', reviewedBy: req.userId, reviewedAt: new Date() },
+        include: {
+          product: { select: { id: true, name: true, sku: true } },
+          requester: { select: { id: true, name: true, email: true } },
+          reviewer: { select: { id: true, name: true, email: true } },
+        },
+      });
+
+      await logAudit({
+        userId: req.userId,
+        action: 'EDIT_REQUEST_APPROVE',
+        entityType: 'edit_request',
+        entityId: editRequest.id,
+        oldValues: oldSnapshot,
+        newValues: { productId: editRequest.productId, changes: safeChanges, reviewedBy: req.userId },
+        ...getRequestMeta(req),
+        departmentId: existingProduct?.departmentId ?? req.departmentId ?? null,
+        strict: true,
+      }, tx);
+
+      return reviewed;
     });
 
     res.json(updated);
@@ -129,19 +168,34 @@ router.patch('/:id/reject', authMiddleware, adminMiddleware, async (req: AuthReq
       return res.status(400).json({ error: 'Request already reviewed' });
     }
 
-    const updated = await prisma.editRequest.update({
-      where: { id: req.params.id },
-      data: {
-        status: 'rejected',
-        rejectionReason: rejectionReason || null,
-        reviewedBy: req.userId,
-        reviewedAt: new Date(),
-      },
-      include: {
-        product: { select: { id: true, name: true, sku: true } },
-        requester: { select: { id: true, name: true, email: true } },
-        reviewer: { select: { id: true, name: true, email: true } },
-      },
+    const updated = await prisma.$transaction(async (tx) => {
+      const reviewed = await tx.editRequest.update({
+        where: { id: req.params.id },
+        data: {
+          status: 'rejected',
+          rejectionReason: rejectionReason || null,
+          reviewedBy: req.userId,
+          reviewedAt: new Date(),
+        },
+        include: {
+          product: { select: { id: true, name: true, sku: true } },
+          requester: { select: { id: true, name: true, email: true } },
+          reviewer: { select: { id: true, name: true, email: true } },
+        },
+      });
+
+      await logAudit({
+        userId: req.userId,
+        action: 'EDIT_REQUEST_REJECT',
+        entityType: 'edit_request',
+        entityId: editRequest.id,
+        oldValues: { status: editRequest.status },
+        newValues: { status: 'rejected', rejectionReason: rejectionReason || null, reviewedBy: req.userId },
+        ...getRequestMeta(req),
+        strict: true,
+      }, tx);
+
+      return reviewed;
     });
 
     res.json(updated);
