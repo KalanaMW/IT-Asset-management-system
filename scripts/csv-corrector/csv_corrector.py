@@ -1,32 +1,36 @@
 #!/usr/bin/env python3
 """
-IMS CSV Corrector
------------------
-Drop any CSV file (or the multi-section IMS export) in this directory and run:
-
-    python csv_corrector.py              # auto-finds CSV files here
-    python csv_corrector.py myfile.csv   # process a specific file
-
-Auto-detects section type (products / categories / locations /
-stock-movements / floor-plans) from column names, maps columns to
-the correct IMS import format, and writes:
-
-    corrected-XXXXX-YYYYMMDD-HHMMSS.csv
+IMS CSV Corrector (Hardened — Member 02 / R2 Tampering, Policy 5.6 & 5.7)
+------------------------------------------------------------------------
+Validates and normalizes CSV files against exact Prisma IMS schemas:
+  - Synchronized Prisma enums (on_backorder, pre_deployment, post_deployment,
+    repair_out, repair_return, defective, found, moved_to_department)
+  - Strict column & enum mapping by default (disables loose fuzzy matching)
+  - Strict numeric validation (rejects negative/unparseable stock, prices,
+    thresholds, and lead times; never fabricates stock=1)
+  - Enforces UNIQUE_FIELDS duplicate detection
+  - Collision-free IDs (omits hardcoded csv-0001 primary keys so the IMS
+    backend allocates atomic server-side IDs)
+  - RFC-4180 streaming multi-section parser (prevents #IMS_SECTION injection
+    inside quoted multi-line cells)
+  - CSV formula neutralization (=, +, -, @, TAB, CR)
+  - Generates companion SHA-256 integrity manifest (.sha256) per output file
 
 No external libraries required.
 """
 
 import csv
+import hashlib
 import io
 import os
-import sys
 import random
 import string
+import sys
 from datetime import datetime
 from difflib import get_close_matches
 
 # ---------------------------------------------------------------------------
-# IMS import schema per section
+# IMS import schema per section — synchronized with backend/prisma/schema.prisma
 # ---------------------------------------------------------------------------
 
 SCHEMAS = {
@@ -52,7 +56,8 @@ SCHEMAS = {
                      'supplier', 'unitPrice', 'status', 'expiryDate',
                      'leadTimeDays', 'notes'],
         'enums': {
-            'status': ['active', 'discontinued', 'obsolete', 'on-backorder'],
+            # Synced with Prisma ProductStatus enum (Policy 5.7)
+            'status': ['active', 'discontinued', 'obsolete', 'on_backorder'],
             'unit':   ['pcs', 'dozen', 'box', 'pack', 'g', 'kg', 'mg', 'oz',
                        'lb', 'ton', 'ml', 'liter', 'gallon', 'cup', 'mm', 'cm',
                        'm', 'km', 'inch', 'ft', 'yard', 'cm2', 'm2', 'roll',
@@ -64,9 +69,13 @@ SCHEMAS = {
         'optional': ['movementType', 'reason', 'locationId'],
         'all':      ['productId', 'quantity', 'movementType', 'reason', 'locationId'],
         'enums': {
-            'movementType': ['stock_in', 'stock_out', 'adjustment', 'transfer',
-                             'damaged', 'returned', 'opening_stock', 'deployment',
-                             'repair', 'disposal', 'borrowed', 'lost'],
+            # Synced with Prisma MovementType enum (Policy 5.7)
+            'movementType': [
+                'stock_in', 'stock_out', 'adjustment', 'transfer',
+                'moved_to_department', 'borrowed', 'returned', 'lost', 'found',
+                'pre_deployment', 'post_deployment', 'repair_out', 'repair_return',
+                'damaged', 'defective', 'disposal', 'opening_stock',
+            ],
         },
     },
     'stock-details': {
@@ -81,8 +90,9 @@ SCHEMAS = {
                      'currentLocationId', 'custodian', 'lastCheckedDate', 'checkedBy', 'notes'],
         'enums': {
             'condition':     ['new', 'good', 'fair', 'poor'],
+            # Synced with Prisma ItemStatus enum (Policy 5.7)
             'currentStatus': ['active', 'damaged', 'sold', 'lost', 'returned',
-                              'deployed', 'borrowed', 'disposed', 'repair'],
+                              'deployed', 'borrowed', 'disposed', 'repair', 'defective'],
         },
     },
     'floor-plans': {
@@ -91,10 +101,6 @@ SCHEMAS = {
         'all':      ['name', 'width', 'height', 'planJson', 'locationId', 'description'],
     },
 }
-
-# ---------------------------------------------------------------------------
-# Column alias table  (lowercase key → standard field name)
-# ---------------------------------------------------------------------------
 
 ALIASES = {
     # --- categories ---
@@ -160,7 +166,7 @@ ALIASES = {
     'warranty expiry': 'warrantyExpiry', 'warranty_expiry': 'warrantyExpiry',
     'warranty expiration': 'warrantyExpiry',
     'warranty notes': 'warrantyNotes', 'warranty_notes': 'warrantyNotes',
-    'item status': 'currentStatus', 'item condition': 'condition',
+    'item condition': 'condition',
     'current location id': 'currentLocationId', 'current_location_id': 'currentLocationId',
     'assigned to': 'custodian',
     'device type': 'itemType', 'kind': 'itemType', 'item type': 'itemType',
@@ -174,23 +180,93 @@ ALIASES = {
     'floor plan height': 'height', 'plan height': 'height',
     'plan json': 'planJson', 'plan data': 'planJson',
     'floor plan data': 'planJson',
-    'linked location': 'locationId',
     'floor plan status': 'notes', 'dimensions': 'notes',
     'objects count': 'notes', 'score': 'notes', 'linked product': 'notes',
 }
 
-# Columns that strongly signal a particular section type
 SIGNALS = {
-    'categories':     {'name', 'description', 'category name', 'category_name'},
-    'locations':      {'type', 'parentid', 'parent id', 'location type', 'location_type'},
-    'products':       {'sku', 'currentstock', 'current stock', 'lowstockthreshold',
-                       'low stock threshold', 'categoryid', 'category id', 'unitprice'},
-    'stock-movements':{'productid', 'product id', 'movementtype', 'movement type',
-                       'movement_type'},
-    'stock-details':  {'serialnumber', 'serial number', 'assettag', 'asset tag',
-                       'stockid', 'stock id', 'macid', 'mac id'},
-    'floor-plans':    {'planjson', 'plan json', 'plandata', 'plan data', 'width', 'height'},
+    'categories':      {'name', 'description', 'category name', 'category_name'},
+    'locations':       {'type', 'parentid', 'parent id', 'location type', 'location_type'},
+    'products':        {'sku', 'currentstock', 'current stock', 'lowstockthreshold',
+                        'low stock threshold', 'categoryid', 'category id', 'unitprice'},
+    'stock-movements': {'productid', 'product id', 'movementtype', 'movement type',
+                        'movement_type'},
+    'stock-details':   {'serialnumber', 'serial number', 'assettag', 'asset tag',
+                        'stockid', 'stock id', 'macid', 'mac id'},
+    'floor-plans':     {'planjson', 'plan json', 'plandata', 'plan data', 'width', 'height'},
 }
+
+UNIQUE_FIELDS = {
+    'categories':      ['name'],
+    'locations':       ['name'],
+    'products':        ['sku'],
+    'stock-movements': [],
+    'stock-details':   ['serialNumber', 'assetTag'],
+    'floor-plans':     ['name'],
+}
+
+FORMULA_PREFIXES = ('=', '+', '-', '@', '\t', '\r')
+
+
+class CsvValidationError(ValueError):
+    """Raised when input CSV rows violate strict integrity or schema rules."""
+
+
+# ---------------------------------------------------------------------------
+# Security & integrity helpers (Policy 5.6 & 5.7)
+# ---------------------------------------------------------------------------
+
+def sanitize_csv_cell(value: str) -> str:
+    """Neutralize spreadsheet formula injection leaders on string cells."""
+    if not isinstance(value, str) or not value:
+        return value
+    if value[0] in FORMULA_PREFIXES:
+        return "'" + value
+    return value
+
+
+def sanitize_row(row: dict) -> dict:
+    return {k: sanitize_csv_cell(str(v) if v is not None else '') for k, v in row.items()}
+
+
+def write_sha256_manifest(csv_path: str) -> str:
+    """Write companion <csv_path>.sha256 integrity manifest and return hex digest."""
+    h = hashlib.sha256()
+    with open(csv_path, 'rb') as f:
+        for chunk in iter(lambda: f.read(65536), b''):
+            h.update(chunk)
+    digest = h.hexdigest()
+    manifest_path = f"{csv_path}.sha256"
+    with open(manifest_path, 'w', encoding='utf-8') as mf:
+        mf.write(f"{digest}  {os.path.basename(csv_path)}\n")
+    return digest
+
+
+def parse_non_negative_int(raw: str, field_name: str, row_num: int, max_val: int = 100_000) -> int:
+    text = (raw or '').strip()
+    if not text:
+        raise CsvValidationError(f"Row {row_num}: '{field_name}' is required and must be a non-negative integer")
+    try:
+        num = float(text)
+    except ValueError:
+        raise CsvValidationError(f"Row {row_num}: invalid integer '{raw}' for '{field_name}'")
+    if not num.is_integer() or int(num) < 0 or int(num) > max_val:
+        raise CsvValidationError(f"Row {row_num}: '{field_name}' must be an integer between 0 and {max_val} (got '{raw}')")
+    return int(num)
+
+
+def parse_optional_non_negative_float(raw: str, field_name: str, row_num: int, max_val: float = 100_000_000.0) -> str:
+    text = (raw or '').strip().replace(',', '')
+    if not text:
+        return ''
+    try:
+        num = float(text)
+    except ValueError:
+        raise CsvValidationError(f"Row {row_num}: invalid numeric value '{raw}' for '{field_name}'")
+    if num < 0 or num > max_val:
+        raise CsvValidationError(f"Row {row_num}: '{field_name}' must be between 0 and {max_val} (got '{raw}')")
+    return str(num)
+
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -204,28 +280,20 @@ def norm(h: str) -> str:
     return h.strip().lower().replace('_', ' ').replace('-', ' ')
 
 
-def map_column(header: str, all_fields: list) -> str | None:
+def map_column(header: str, all_fields: list, allow_fuzzy: bool = False):
+    """Map column header using exact/alias matches; fuzzy matching disabled by default (Policy 5.7)."""
     h = norm(header)
-    # 1. alias table first — aliases encode user intent more precisely
-    #    (e.g. "category" → categoryId, not the computed JSON "category" field)
     candidate = ALIASES.get(h)
     if candidate and candidate in all_fields:
         return candidate
-    # 2. exact match against standard field names (case-insensitive)
     for f in all_fields:
         if h == f.lower():
             return f
-    # 3. fuzzy match against standard field names
-    lower_fields = [f.lower() for f in all_fields]
-    hits = get_close_matches(h, lower_fields, n=1, cutoff=0.75)
-    if hits:
-        return all_fields[lower_fields.index(hits[0])]
-    # 4. fuzzy match through aliases
-    alias_hits = get_close_matches(h, list(ALIASES), n=1, cutoff=0.80)
-    if alias_hits:
-        candidate = ALIASES[alias_hits[0]]
-        if candidate in all_fields:
-            return candidate
+    if allow_fuzzy:
+        lower_fields = [f.lower() for f in all_fields]
+        hits = get_close_matches(h, lower_fields, n=1, cutoff=0.85)
+        if hits:
+            return all_fields[lower_fields.index(hits[0])]
     return None
 
 
@@ -235,7 +303,6 @@ def detect_section(headers: list) -> str:
     best = max(scores, key=scores.get)
     if scores[best] > 0:
         return best
-    # fall back: highest column-mapping coverage
     best_sec, best_cov = 'products', 0
     for sec, schema in SCHEMAS.items():
         cov = sum(1 for h in headers if map_column(h, schema['all']) is not None)
@@ -244,108 +311,161 @@ def detect_section(headers: list) -> str:
     return best_sec
 
 
-def normalize_enum(value: str, valid: list) -> str:
+def normalize_enum(value: str, valid: list, field_name: str = 'enum', row_num: int = 0) -> str:
+    """Strictly normalize enum value against Prisma enum list; reject invalid values (Policy 5.7)."""
     v = value.lower().strip().replace(' ', '_').replace('-', '_')
     for val in valid:
         if v == val.lower().replace('-', '_'):
             return val
-    hits = get_close_matches(v, [x.lower() for x in valid], n=1, cutoff=0.6)
-    if hits:
-        return valid[[x.lower() for x in valid].index(hits[0])]
-    return value
+    raise CsvValidationError(
+        f"Row {row_num}: invalid value '{value}' for '{field_name}'. Allowed: {', '.join(valid)}"
+    )
 
 
-def correct_rows(rows: list, section: str) -> tuple:
+def correct_rows(rows: list, section: str, strict: bool = True) -> tuple:
     schema = SCHEMAS[section]
     all_fields = schema['all']
     enums = schema.get('enums', {})
 
     if not rows:
-        return [], {'mapped': {}, 'unmapped': [], 'missing_required': schema['required'], 'rows': 0}
+        return [], {'mapped': {}, 'unmapped': [], 'missing_required': schema['required'], 'rows': 0, 'errors': []}
 
     input_headers = list(rows[0].keys())
-    mapping = {}   # input_col → standard_col  (first match wins per target)
+    mapping = {}
     unmapped = []
 
     for h in input_headers:
-        std = map_column(h, all_fields)
+        std = map_column(h, all_fields, allow_fuzzy=not strict)
         if std and std not in mapping.values():
             mapping[h] = std
         else:
             unmapped.append(h)
 
     missing_required = [r for r in schema['required'] if r not in mapping.values()]
-
+    errors = []
     corrected = []
-    for row in rows:
+
+    for idx, row in enumerate(rows, start=1):
         new_row = {f: '' for f in all_fields}
         for src, dst in mapping.items():
-            val = row.get(src, '').strip()
+            val = (row.get(src) or '').strip()
             if dst in enums and val:
-                val = normalize_enum(val, enums[dst])
+                try:
+                    val = normalize_enum(val, enums[dst], dst, idx)
+                except CsvValidationError as exc:
+                    errors.append(str(exc))
+                    continue
             new_row[dst] = val
+
+        # Strict numeric validation for products and stock-movements
+        if section == 'products':
+            if new_row.get('currentStock', '') != '':
+                try:
+                    new_row['currentStock'] = str(parse_non_negative_int(new_row['currentStock'], 'currentStock', idx))
+                except CsvValidationError as exc:
+                    errors.append(str(exc))
+            if new_row.get('lowStockThreshold', '') != '':
+                try:
+                    new_row['lowStockThreshold'] = str(parse_non_negative_int(new_row['lowStockThreshold'], 'lowStockThreshold', idx))
+                except CsvValidationError as exc:
+                    errors.append(str(exc))
+            if new_row.get('unitPrice', '') != '':
+                try:
+                    new_row['unitPrice'] = parse_optional_non_negative_float(new_row['unitPrice'], 'unitPrice', idx)
+                except CsvValidationError as exc:
+                    errors.append(str(exc))
+            if new_row.get('leadTimeDays', '') != '':
+                try:
+                    new_row['leadTimeDays'] = str(parse_non_negative_int(new_row['leadTimeDays'], 'leadTimeDays', idx, 3650))
+                except CsvValidationError as exc:
+                    errors.append(str(exc))
+        elif section == 'stock-movements':
+            if new_row.get('quantity', '') != '':
+                try:
+                    qty = int(float(new_row['quantity']))
+                    mtype = new_row.get('movementType', 'stock_in') or 'stock_in'
+                    if mtype != 'adjustment' and qty <= 0:
+                        raise CsvValidationError(f"Row {idx}: quantity must be positive for '{mtype}' (got '{new_row['quantity']}')")
+                    if qty == 0 or abs(qty) > 10_000:
+                        raise CsvValidationError(f"Row {idx}: quantity out of allowed bounds (got '{new_row['quantity']}')")
+                    new_row['quantity'] = str(qty)
+                except ValueError:
+                    errors.append(f"Row {idx}: invalid integer quantity '{new_row['quantity']}'")
+                except CsvValidationError as exc:
+                    errors.append(str(exc))
+
         corrected.append(new_row)
+
+    if strict and errors:
+        raise CsvValidationError('; '.join(errors))
 
     report = {
         'mapped':           mapping,
         'unmapped':         unmapped,
         'missing_required': missing_required,
         'rows':             len(corrected),
+        'errors':           errors,
     }
     return corrected, report
 
 
-UNIQUE_FIELDS = {
-    'categories':      ['name'],
-    'locations':       ['name'],
-    'products':        ['sku'],
-    'stock-movements': [],
-    'stock-details':   ['serialNumber', 'assetTag'],
-    'floor-plans':     ['name'],
-}
-
-
-def validate_and_clean(rows: list, section: str) -> tuple:
+def validate_and_clean(rows: list, section: str, strict: bool = True) -> tuple:
     """
-    After correction:
-    - Skip rows where every required field is empty.
-    - Warn when a required field has empty values.
-    - Warn when a unique key field has duplicates.
-    - Strip optional columns that are entirely empty (keeps output lean).
-    Returns (cleaned_rows, output_fieldnames).
+    Validate cleaned rows:
+    - Skip completely blank rows
+    - Enforce UNIQUE_FIELDS duplicate detection (Policy 5.7)
+    - Sanitize formula-injection prefixes on all string cells (Policy 5.6)
     """
-    schema   = SCHEMAS[section]
+    schema = SCHEMAS[section]
     required = schema['required']
     all_fields = schema['all']
-    # Drop rows where ALL required fields are empty
+
     valid, skipped = [], 0
     for row in rows:
-        if all(not row.get(f, '').strip() for f in required):
+        if all(not (row.get(f) or '').strip() for f in required):
             skipped += 1
         else:
             valid.append(row)
     if skipped:
         print(f"  SKIPPED : {skipped} row(s) — all required fields empty")
 
-    # Warn: required fields with any empty value
+    # Enforce UNIQUE_FIELDS duplicate detection (previously unimplemented)
+    duplicates = []
+    for ufield in UNIQUE_FIELDS.get(section, []):
+        seen = {}
+        for idx, r in enumerate(valid, start=1):
+            val = (r.get(ufield) or '').strip().lower()
+            if not val:
+                continue
+            if val in seen:
+                duplicates.append(f"Duplicate {ufield} '{r[ufield]}' at rows {seen[val]} and {idx}")
+            else:
+                seen[val] = idx
+
+    if duplicates:
+        if strict:
+            raise CsvValidationError('; '.join(duplicates))
+        for msg in duplicates:
+            print(f"  WARNING : {msg}")
+
     for field in required:
-        n_empty = sum(1 for r in valid if not r.get(field, '').strip())
+        n_empty = sum(1 for r in valid if not (r.get(field) or '').strip())
         if n_empty:
             print(f"  WARNING : '{field}' empty in {n_empty}/{len(valid)} row(s) — fill manually")
 
-    # Keep: required columns always + optional columns with at least one value
-    has_data = {f for f in all_fields if any(r.get(f, '').strip() for r in valid)}
+    has_data = {f for f in all_fields if any((r.get(f) or '').strip() for r in valid)}
     keep = [f for f in all_fields if f in required or f in has_data]
-
-    cleaned = [{f: r.get(f, '') for f in keep} for r in valid]
+    cleaned = [sanitize_row({f: r.get(f, '') for f in keep}) for r in valid]
     return cleaned, keep
 
 
-def write_csv(path: str, rows: list, fieldnames: list):
+def write_csv(path: str, rows: list, fieldnames: list) -> str:
+    safe_rows = [sanitize_row(r) for r in rows]
     with open(path, 'w', newline='', encoding='utf-8') as f:
         w = csv.DictWriter(f, fieldnames=fieldnames)
         w.writeheader()
-        w.writerows(rows)
+        w.writerows(safe_rows)
+    return write_sha256_manifest(path)
 
 
 def slug(value: str, fallback: str) -> str:
@@ -364,18 +484,18 @@ def is_inventory_list(headers: list) -> bool:
     return has_description and len(matched) >= 2
 
 
-def write_unified_csv(path: str, sections: dict):
+def write_unified_csv(path: str, sections: dict) -> str:
     with open(path, 'w', newline='', encoding='utf-8') as f:
         for section, payload in sections.items():
             f.write(f"#IMS_SECTION,{section}\n")
             writer = csv.DictWriter(f, fieldnames=payload['fieldnames'])
             writer.writeheader()
-            writer.writerows(payload['rows'])
+            writer.writerows([sanitize_row(r) for r in payload['rows']])
             f.write("\n")
+    return write_sha256_manifest(path)
 
 
 def _pick(row: dict, *keys: str) -> str:
-    """Return the first non-empty value from the row for any of the given keys."""
     for k in keys:
         v = (row.get(k) or '').strip()
         if v:
@@ -399,13 +519,21 @@ def infer_location_type(name: str) -> str:
 
 
 def convert_inventory_list(rows: list) -> dict:
+    """
+    Hardened inventory list converter (Policy 5.7):
+    - Rejects negative/unparseable Count, Low Stock Threshold, Unit Price, Lead Time
+      instead of silently defaulting stock=1.
+    - Omits colliding hardcoded primary key IDs (csv-0001) so the backend allocates
+      collision-free IDs atomically.
+    - Uses Prisma-aligned status enum ('on_backorder').
+    """
     now = datetime.now().isoformat(timespec='milliseconds') + 'Z'
     dept_id = ''
     locations = {}
     categories = {}
     products = []
+    errors = []
 
-    # Notes fields: per-unit details that have no product-level field
     NOTES_FIELDS = [
         ('Model Number', 'Model'), ('Serial Number', 'Serial'),
         ('MAC ID', 'MAC'), ('MAC Address', 'MAC'),
@@ -435,19 +563,23 @@ def convert_inventory_list(rows: list) -> dict:
         ('Purchase Date', 'Purchase Date'), ('Date Added', 'Date Added'),
     ]
 
+    status_map = {
+        'active': 'active', 'discontinued': 'discontinued',
+        'obsolete': 'obsolete', 'on-backorder': 'on_backorder',
+        'on_backorder': 'on_backorder', 'on backorder': 'on_backorder',
+        'backorder': 'on_backorder',
+    }
+
     for idx, row in enumerate(rows, start=1):
         description = _pick(row, 'Description', 'Item Name', 'Product Name', 'Name', 'Product')
         if not description:
             continue
 
-        # Location: try several column names
-        raw_location = _pick(row, 'Location', 'Current Location', 'Location Name',
-                             'Place', 'Room', 'Area')
+        raw_location = _pick(row, 'Location', 'Current Location', 'Location Name', 'Place', 'Room', 'Area')
         location_name = raw_location or 'Unassigned'
-        location_id = f"csv-loc-{slug(location_name, f'location-{idx}')}"
-        if location_id not in locations:
-            locations[location_id] = {
-                'id': location_id,
+        loc_key = slug(location_name, f'location-{idx}')
+        if loc_key not in locations:
+            locations[loc_key] = {
                 'name': location_name,
                 'type': infer_location_type(location_name),
                 'parentId': '',
@@ -455,17 +587,13 @@ def convert_inventory_list(rows: list) -> dict:
                 'notes': '',
                 'createdAt': now,
                 'updatedAt': now,
-                'parent': '',
-                'children': '[]',
             }
 
-        # Category: per unique Category/Kind/Category Name value
         raw_cat = _pick(row, 'Category', 'Category Name', 'Kind')
         cat_name = raw_cat or 'Imported Items'
-        cat_id = f"csv-cat-{slug(cat_name, 'imported-items')}"
-        if cat_id not in categories:
-            categories[cat_id] = {
-                'id': cat_id,
+        cat_key = slug(cat_name, 'imported-items')
+        if cat_key not in categories:
+            categories[cat_key] = {
                 'name': cat_name,
                 'description': 'Imported from CSV',
                 'departmentId': dept_id,
@@ -473,54 +601,45 @@ def convert_inventory_list(rows: list) -> dict:
                 'updatedAt': now,
             }
 
-        # Stock count
+        # Strict numeric validation — never silently default invalid numbers to stock=1
         count_raw = _pick(row, 'Count', 'Quantity', 'Opening Stock', 'Current Stock', 'Stock')
         try:
-            stock = int(float(count_raw)) if count_raw else 1
-        except ValueError:
-            stock = 1
+            stock = parse_non_negative_int(count_raw, 'Count', idx) if count_raw else 0
+        except CsvValidationError as exc:
+            errors.append(str(exc))
+            continue
 
-        # Low stock threshold
         lst_raw = _pick(row, 'Low Stock Threshold')
         try:
-            lst = int(float(lst_raw)) if lst_raw else 1
-        except ValueError:
-            lst = 1
+            lst = parse_non_negative_int(lst_raw, 'Low Stock Threshold', idx) if lst_raw else 10
+        except CsvValidationError as exc:
+            errors.append(str(exc))
+            continue
 
-        # Unit
-        unit_val = _pick(row, 'Unit') or 'pcs'
-
-        # Supplier
-        supplier_val = _pick(row, 'Supplier', 'Vendor', 'Supplier / Vendor', 'Brand')
-
-        # Unit price
         price_raw = _pick(row, 'Unit Cost', 'Unit Price', 'Cost')
         try:
-            price_val = str(float(price_raw.replace(',', ''))) if price_raw else ''
-        except ValueError:
-            price_val = ''
+            price_val = parse_optional_non_negative_float(price_raw, 'Unit Price', idx)
+        except CsvValidationError as exc:
+            errors.append(str(exc))
+            continue
 
-        # Status
-        raw_status = _pick(row, 'Status', 'Stock Status').lower().strip()
-        status_map = {
-            'active': 'active', 'discontinued': 'discontinued',
-            'obsolete': 'obsolete', 'on-backorder': 'on-backorder',
-            'on backorder': 'on-backorder', 'backorder': 'on-backorder',
-        }
-        status_val = status_map.get(raw_status, 'active')
-
-        # Expiry date
-        expiry_val = _pick(row, 'Warranty Expiry', 'License Expiration',
-                           'Expiry Date', 'License End Date')
-
-        # Lead time
         lt_raw = _pick(row, 'Lead Time Days', 'Lead Time')
         try:
-            lt_val = str(int(float(lt_raw))) if lt_raw else ''
-        except ValueError:
-            lt_val = ''
+            lt_val = str(parse_non_negative_int(lt_raw, 'Lead Time Days', idx, 3650)) if lt_raw else ''
+        except CsvValidationError as exc:
+            errors.append(str(exc))
+            continue
 
-        # Build notes from per-unit fields
+        raw_status = _pick(row, 'Status', 'Stock Status').lower().strip()
+        if raw_status and raw_status not in status_map:
+            errors.append(f"Row {idx}: invalid product status '{raw_status}'")
+            continue
+        status_val = status_map.get(raw_status, 'active')
+
+        unit_val = _pick(row, 'Unit') or 'pcs'
+        supplier_val = _pick(row, 'Supplier', 'Vendor', 'Supplier / Vendor', 'Brand')
+        expiry_val = _pick(row, 'Warranty Expiry', 'License Expiration', 'Expiry Date', 'License End Date')
+
         note_parts = []
         seen_values = set()
         for col, label in NOTES_FIELDS:
@@ -528,25 +647,20 @@ def convert_inventory_list(rows: list) -> dict:
             if v and v not in seen_values:
                 note_parts.append(f"{label}: {v}")
                 seen_values.add(v)
-        # Also add any extra Note/Remarks columns
         extra_note = _pick(row, 'Note', 'Remarks', 'Notes')
         if extra_note and extra_note not in seen_values:
             note_parts.append(extra_note)
 
-        product_no = len(products) + 1
-        products.append({
-            'id': f"csv-{product_no:04d}",
-            'sku': f"CSV-{product_no:04d}",
+        # Collision-free: omit hardcoded csv-0001 'id' so backend assigns atomic IDs
+        products.append(sanitize_row({
+            'sku': _pick(row, 'SKU', 'Product Code', 'Item Code'),
             'name': description[:80],
             'description': description,
-            'categoryId': cat_id,
             'category': cat_name,
             'departmentId': dept_id,
-            'department': '',
             'unit': unit_val,
             'currentStock': str(stock),
             'lowStockThreshold': str(lst),
-            'locationId': location_id,
             'location': location_name,
             'supplier': supplier_val,
             'unitPrice': price_val,
@@ -556,29 +670,33 @@ def convert_inventory_list(rows: list) -> dict:
             'notes': '; '.join(note_parts),
             'createdAt': now,
             'updatedAt': now,
-        })
+        }))
+
+    if errors:
+        raise CsvValidationError('; '.join(errors))
 
     return {
         'categories': {
-            'fieldnames': ['id', 'name', 'description', 'departmentId', 'createdAt', 'updatedAt'],
-            'rows': list(categories.values()),
+            'fieldnames': ['name', 'description', 'departmentId', 'createdAt', 'updatedAt'],
+            'rows': [sanitize_row(c) for c in categories.values()],
         },
         'locations': {
-            'fieldnames': ['id', 'name', 'type', 'parentId', 'departmentId', 'notes', 'createdAt', 'updatedAt', 'parent', 'children'],
-            'rows': list(locations.values()),
+            'fieldnames': ['name', 'type', 'parentId', 'departmentId', 'notes', 'createdAt', 'updatedAt'],
+            'rows': [sanitize_row(l) for l in locations.values()],
         },
         'products': {
-            'fieldnames': ['id', 'sku', 'name', 'description', 'categoryId', 'category', 'departmentId', 'department', 'unit', 'currentStock', 'lowStockThreshold', 'locationId', 'location', 'supplier', 'unitPrice', 'status', 'expiryDate', 'leadTimeDays', 'notes', 'createdAt', 'updatedAt'],
+            'fieldnames': [
+                'sku', 'name', 'description', 'category', 'departmentId', 'unit',
+                'currentStock', 'lowStockThreshold', 'location', 'supplier',
+                'unitPrice', 'status', 'expiryDate', 'leadTimeDays', 'notes',
+                'createdAt', 'updatedAt',
+            ],
             'rows': products,
-        },
-        'floor-plans': {
-            'fieldnames': ['id', 'name', 'locationId', 'departmentId', 'width', 'height', 'planJson', 'createdAt', 'updatedAt', 'location'],
-            'rows': [],
         },
     }
 
 
-def print_report(section: str, report: dict, out_name: str):
+def print_report(section: str, report: dict, out_name: str, digest: str = ''):
     status = 'OK' if not report['missing_required'] else 'INCOMPLETE'
     print(f"\n  [{status}] {section}")
     print(f"  Rows    : {report['rows']}")
@@ -592,16 +710,18 @@ def print_report(section: str, report: dict, out_name: str):
     if report['missing_required']:
         print(f"  MISSING : {report['missing_required']}  <- fill these manually")
     print(f"  Output  : {out_name}")
+    if digest:
+        print(f"  SHA-256 : {digest}")
 
 
 # ---------------------------------------------------------------------------
-# Multi-section IMS export parser
+# RFC-4180 streaming multi-section IMS export parser (Policy 5.7)
 # ---------------------------------------------------------------------------
 
 def parse_ims_export(filepath: str) -> dict:
     """
-    Parse a multi-section IMS export file.
-    Returns { section_name: [row_dicts, ...], ... }
+    Parse a multi-section IMS export file using RFC-4180 csv.reader so embedded
+    newlines inside quoted cells cannot inject fake '#IMS_SECTION,' directives.
     """
     sections = {}
     current_section = None
@@ -609,24 +729,20 @@ def parse_ims_export(filepath: str) -> dict:
     current_rows = []
 
     with open(filepath, newline='', encoding='utf-8-sig') as f:
-        content = f.read()
-
-    for line in content.splitlines():
-        if not line.strip():
-            continue
-        if line.startswith('#IMS_SECTION,'):
-            if current_section is not None and current_headers is not None:
-                sections[current_section] = current_rows
-            current_section = line.split(',', 1)[1].strip()
-            current_headers = None
-            current_rows = []
-            continue
-        reader = csv.reader(io.StringIO(line))
-        values = next(reader)
-        if current_section and current_headers is None:
-            current_headers = [v.strip() for v in values]
-        elif current_section and current_headers:
-            if any(v.strip() for v in values):
+        reader = csv.reader(f)
+        for values in reader:
+            if not values or not any(v.strip() for v in values):
+                continue
+            if values[0].strip() == '#IMS_SECTION' and len(values) >= 2:
+                if current_section is not None and current_headers is not None:
+                    sections[current_section] = current_rows
+                current_section = values[1].strip()
+                current_headers = None
+                current_rows = []
+                continue
+            if current_section and current_headers is None:
+                current_headers = [v.strip() for v in values]
+            elif current_section and current_headers:
                 row = dict(zip(current_headers, [v.strip() for v in values]))
                 current_rows.append(row)
 
@@ -637,29 +753,21 @@ def parse_ims_export(filepath: str) -> dict:
 
 
 def load_format_columns(path: str) -> dict:
-    """
-    Read format.csv and return { section_name: [col1, col2, ...] }.
-    Only reads the header row for each section — data rows are ignored.
-    """
     result = {}
     current_section = None
-    with open(path, encoding='utf-8-sig') as f:
-        content = f.read()
-    for line in content.splitlines():
-        if not line.strip():
-            continue
-        if line.startswith('#IMS_SECTION,'):
-            current_section = line.split(',', 1)[1].strip()
-            continue
-        if current_section and current_section not in result:
-            reader = csv.reader(io.StringIO(line))
-            cols = [c.strip() for c in next(reader)]
-            result[current_section] = cols
+    with open(path, newline='', encoding='utf-8-sig') as f:
+        for values in csv.reader(f):
+            if not values or not any(v.strip() for v in values):
+                continue
+            if values[0].strip() == '#IMS_SECTION' and len(values) >= 2:
+                current_section = values[1].strip()
+                continue
+            if current_section and current_section not in result:
+                result[current_section] = [c.strip() for c in values]
     return result
 
 
 def apply_format(format_path: str):
-    """Update SCHEMAS['all'] with columns from format.csv."""
     if not os.path.exists(format_path):
         return
     fmt = load_format_columns(format_path)
@@ -670,19 +778,14 @@ def apply_format(format_path: str):
     print(f"  format.csv loaded  ->  {loaded}")
 
 
-# ---------------------------------------------------------------------------
-# Main entry per file
-# ---------------------------------------------------------------------------
-
 def process_file(input_path: str):
-    filename  = os.path.basename(input_path)
-    out_dir   = os.path.dirname(input_path)
-    date_str  = datetime.now().strftime('%Y%m%d-%H%M%S')
+    filename = os.path.basename(input_path)
+    out_dir = os.path.dirname(input_path)
+    date_str = datetime.now().strftime('%Y%m%d-%H%M%S')
 
     print(f"\n{'-'*55}")
     print(f"  File : {filename}")
 
-    # Detect if it is a multi-section IMS export
     with open(input_path, encoding='utf-8-sig') as f:
         first_line = f.readline().strip()
 
@@ -696,50 +799,44 @@ def process_file(input_path: str):
             if sec_name not in SCHEMAS:
                 print(f"  Skip  : unknown section '{sec_name}'")
                 continue
-            corrected, report = correct_rows(rows, sec_name)
-            uid      = rand_id(5)
+            corrected, report = correct_rows(rows, sec_name, strict=True)
+            uid = rand_id(5)
             out_name = f"corrected-{uid}-{date_str}.csv"
             out_path = os.path.join(out_dir, out_name)
-            print_report(sec_name, report, out_name)
-            cleaned, fieldnames = validate_and_clean(corrected, sec_name)
-            write_csv(out_path, cleaned, fieldnames)
+            cleaned, fieldnames = validate_and_clean(corrected, sec_name, strict=True)
+            digest = write_csv(out_path, cleaned, fieldnames)
+            print_report(sec_name, report, out_name, digest)
     else:
-        # Plain CSV
         with open(input_path, newline='', encoding='utf-8-sig') as f:
             reader = csv.DictReader(f)
             headers = list(reader.fieldnames or [])
-            rows    = list(reader)
+            rows = list(reader)
 
         if is_inventory_list(headers):
             uid = rand_id(5)
             out_name = f"corrected-{uid}-{date_str}.csv"
             out_path = os.path.join(out_dir, out_name)
             sections = convert_inventory_list(rows)
-            write_unified_csv(out_path, sections)
+            digest = write_unified_csv(out_path, sections)
             print("  Format: Inventory list")
             print(f"  Rows   : {len(sections['products']['rows'])} product(s)")
             print(f"  Output : {out_name}")
+            print(f"  SHA-256: {digest}")
             return
 
         section = detect_section(headers)
-        print(f"  Format: Plain CSV")
-        corrected, report = correct_rows(rows, section)
-        uid      = rand_id(5)
+        print("  Format: Plain CSV")
+        corrected, report = correct_rows(rows, section, strict=True)
+        uid = rand_id(5)
         out_name = f"corrected-{uid}-{date_str}.csv"
         out_path = os.path.join(out_dir, out_name)
-        print_report(section, report, out_name)
-        cleaned, fieldnames = validate_and_clean(corrected, section)
-        write_csv(out_path, cleaned, fieldnames)
+        cleaned, fieldnames = validate_and_clean(corrected, section, strict=True)
+        digest = write_csv(out_path, cleaned, fieldnames)
+        print_report(section, report, out_name, digest)
 
-
-# ---------------------------------------------------------------------------
-# Entry point
-# ---------------------------------------------------------------------------
 
 def main():
     script_dir = os.path.dirname(os.path.abspath(__file__))
-
-    # Always load format.csv first to set the target column structure
     apply_format(os.path.join(script_dir, 'format.csv'))
 
     if len(sys.argv) > 1:
@@ -749,7 +846,11 @@ def main():
         if not os.path.exists(target):
             print(f"File not found: {target}")
             sys.exit(1)
-        process_file(target)
+        try:
+            process_file(target)
+        except CsvValidationError as exc:
+            print(f"  VALIDATION FAILED: {exc}")
+            sys.exit(2)
         return
 
     csv_files = sorted(
@@ -761,12 +862,15 @@ def main():
 
     if not csv_files:
         print("No CSV files found in this directory.")
-        print("Place your CSV file(s) here and run again.")
         sys.exit(0)
 
     print(f"Found {len(csv_files)} file(s) to process.")
     for fname in csv_files:
-        process_file(os.path.join(script_dir, fname))
+        try:
+            process_file(os.path.join(script_dir, fname))
+        except CsvValidationError as exc:
+            print(f"  VALIDATION FAILED ({fname}): {exc}")
+            sys.exit(2)
 
     print(f"\n{'-'*55}")
     print("Done.")
