@@ -6,7 +6,15 @@ import type { UserRole } from '@prisma/client';
 import prisma from '../utils/prisma';
 import { logAudit, getRequestMeta } from '../utils/audit';
 import { authLimiter, passwordLimiter } from '../middleware/rateLimiter';
-import { authMiddleware, AuthRequest, getJwtSecret } from '../middleware/auth';
+import {
+  authMiddleware,
+  AuthRequest,
+  getJwtSecret,
+  JWT_ALGORITHM,
+  JWT_ISSUER,
+  JWT_AUDIENCE,
+  JWT_EXPIRY,
+} from '../middleware/auth';
 import { validatePassword } from '../utils/passwordPolicy';
 
 const router = Router();
@@ -30,8 +38,19 @@ function validateRegister(body: any): string | null {
   return null;
 }
 
-function signToken(userId: string, role: string, departmentId?: string): string {
-  return jwt.sign({ userId, role, departmentId }, getJwtSecret(), { expiresIn: '7d' });
+const DUMMY_PASSWORD_HASH = '$2a$10$CwTycUXWue0Thq9StjUM0uJ8l4aY6l6G2hY2w0E4p8X9Y1Z2a3b4c';
+
+function signToken(userId: string, role: string, tokenVersion: number, departmentId?: string): string {
+  return jwt.sign(
+    { userId, role, departmentId, tv: tokenVersion },
+    getJwtSecret(),
+    {
+      algorithm: JWT_ALGORITHM,
+      expiresIn: JWT_EXPIRY,
+      issuer: JWT_ISSUER,
+      audience: JWT_AUDIENCE,
+    },
+  );
 }
 
 function isLocalSetupRequest(req: Request): boolean {
@@ -40,7 +59,7 @@ function isLocalSetupRequest(req: Request): boolean {
 }
 
 const COOKIE_NAME = 'token';
-const COOKIE_MAX_AGE = 7 * 24 * 60 * 60 * 1000; // 7 days — matches JWT expiry
+const COOKIE_MAX_AGE = 60 * 60 * 1000; // 1 hour — matches short-lived JWT expiry (Policy 4.1)
 
 function setAuthCookie(res: Response, token: string): void {
   res.cookie(COOKIE_NAME, token, {
@@ -91,12 +110,16 @@ router.post('/ensure-superadmin', authLimiter, async (req: Request, res: Respons
       },
     });
 
+    // Policy 4.6: Never transmit plaintext bootstrap credentials over HTTP response bodies
+    if (process.env.NODE_ENV !== 'production') {
+      console.info('[bootstrap] Initial superadmin created for admin@ims.local. Retrieve password from secure server provisioning.');
+    }
+
     res.json({
       exists: false,
       created: true,
       email: 'admin@ims.local',
-      temporaryPassword,
-      message: 'Temporary superadmin created. Complete initial setup immediately.',
+      message: 'Temporary superadmin created. Retrieve credentials from server provisioning logs and complete initial setup immediately.',
     });
   } catch (error) {
     next(error);
@@ -117,46 +140,54 @@ router.post('/register', authLimiter, async (req: Request, res: Response, next: 
     const existing = await prisma.user.findUnique({ where: { email } });
     if (existing) return res.status(400).json({ error: 'User already exists' });
 
-    // Validate invite code if provided
-    let role: UserRole = 'staff';
-    if (inviteCode) {
-      const invite = await prisma.inviteCode.findUnique({ where: { code: inviteCode } });
-      if (!invite) return res.status(400).json({ error: 'Invalid invite code' });
-      if (invite.usedAt) return res.status(400).json({ error: 'Invite already used' });
-      if (new Date() > invite.expiresAt) return res.status(400).json({ error: 'Invite expired' });
-
-      role = invite.role;
-
-      // Mark invite as used
-      await prisma.inviteCode.update({
-        where: { id: invite.id },
-        data: { usedAt: new Date(), usedBy: 'pending' }, // Will be updated to actual user ID after user creation
-      });
-    }
-
     const passwordHash = await bcrypt.hash(password, 10);
-    const user = await prisma.user.create({
-      data: { name, email, passwordHash, role, initialSetupComplete: true },
-    });
 
-    // Update invite code with actual user ID if invite was used
-    if (inviteCode) {
-      const invite = await prisma.inviteCode.findUnique({ where: { code: inviteCode } });
-      if (invite) {
-        await prisma.inviteCode.update({
-          where: { id: invite.id },
-          data: { usedBy: user.id },
+    // Policy 4.5: Atomic single-use invite redemption + user creation inside a single transaction
+    const user = await prisma.$transaction(async (tx) => {
+      let role: UserRole = 'staff';
+      let claimedInviteId: string | null = null;
+
+      if (inviteCode) {
+        const now = new Date();
+        const invite = await tx.inviteCode.findUnique({ where: { code: inviteCode } });
+        if (!invite) throw Object.assign(new Error('Invalid invite code'), { status: 400 });
+        if (invite.usedAt) throw Object.assign(new Error('Invite already used'), { status: 409 });
+        if (now > invite.expiresAt) throw Object.assign(new Error('Invite expired'), { status: 400 });
+
+        const claimResult = await tx.inviteCode.updateMany({
+          where: { id: invite.id, usedAt: null, expiresAt: { gt: now } },
+          data: { usedAt: now, usedBy: 'claiming' },
+        });
+        if (claimResult.count !== 1) {
+          throw Object.assign(new Error('Invite already used'), { status: 409 });
+        }
+
+        role = invite.role;
+        claimedInviteId = invite.id;
+      }
+
+      const created = await tx.user.create({
+        data: { name, email, passwordHash, role, initialSetupComplete: true },
+      });
+
+      if (claimedInviteId) {
+        await tx.inviteCode.update({
+          where: { id: claimedInviteId },
+          data: { usedBy: created.id },
         });
       }
-    }
 
-    const token = signToken(user.id, user.role, user.departmentId ?? undefined);
+      return created;
+    });
+
+    const token = signToken(user.id, user.role, user.tokenVersion ?? 0, user.departmentId ?? undefined);
     setAuthCookie(res, token);
+    // Policy 4.2: Deliver JWT exclusively via HttpOnly cookie, never in JSON body
     res.json({
-      token,
       user: { id: user.id, name: user.name, email: user.email, role: user.role, departmentId: user.departmentId, initialSetupComplete: user.initialSetupComplete }
     });
-  } catch (error) {
+  } catch (error: any) {
+    if (error?.status) return res.status(error.status).json({ error: error.message });
     next(error);
   }
 });
@@ -171,28 +202,30 @@ router.post('/login', authLimiter, async (req: Request, res: Response, next: Nex
 
     const user = await prisma.user.findUnique({ where: { email } });
     if (!user) {
-      logAudit({ action: 'LOGIN_FAILURE', entityType: 'user', entityId: 'unknown', changes: { email, reason: 'user_not_found' }, ...getRequestMeta(req) });
+      // Policy 4.4: Constant-time dummy comparison + uniform error to block account enumeration
+      await bcrypt.compare(password, DUMMY_PASSWORD_HASH);
+      logAudit({ action: 'LOGIN_FAILURE', entityType: 'user', entityId: 'unknown', changes: { email, reason: 'invalid_credentials' }, ...getRequestMeta(req) });
       return res.status(401).json({ error: 'Invalid credentials' });
     }
 
     if (user.lockedUntil && user.lockedUntil > new Date()) {
-      const minutesLeft = Math.ceil((user.lockedUntil.getTime() - Date.now()) / 60000);
-      return res.status(429).json({ error: `Account locked. Try again in ${minutesLeft} minute(s).` });
+      logAudit({ userId: user.id, action: 'LOGIN_FAILURE', entityType: 'user', entityId: user.id, changes: { email: user.email, reason: 'account_locked' }, ...getRequestMeta(req) });
+      return res.status(429).json({ error: 'Too many failed login attempts. Please try again later.' });
     }
 
     const passwordMatch = await bcrypt.compare(password, user.passwordHash);
     if (!passwordMatch) {
-      const attempts = user.failedLoginAttempts + 1;
+      const attempts = (user.failedLoginAttempts ?? 0) + 1;
       const lockout = attempts >= 5 ? new Date(Date.now() + 15 * 60 * 1000) : null;
       await prisma.user.update({
         where: { id: user.id },
         data: { failedLoginAttempts: attempts, ...(lockout ? { lockedUntil: lockout } : {}) },
       });
       logAudit({ userId: user.id, action: 'LOGIN_FAILURE', entityType: 'user', entityId: user.id, changes: { email: user.email, name: user.name, attempts, locked: !!lockout }, ...getRequestMeta(req) });
-      const msg = lockout
-        ? 'Too many failed attempts. Account locked for 15 minutes.'
-        : `Invalid credentials. ${5 - attempts} attempt(s) remaining.`;
-      return res.status(401).json({ error: msg });
+      if (lockout) {
+        return res.status(429).json({ error: 'Too many failed login attempts. Please try again later.' });
+      }
+      return res.status(401).json({ error: 'Invalid credentials' });
     }
 
     await prisma.user.update({
@@ -211,10 +244,10 @@ router.post('/login', authLimiter, async (req: Request, res: Response, next: Nex
       select: { departmentId: true, department: { select: { id: true, name: true, description: true } } },
     }) : [];
 
-    const token = signToken(user.id, user.role, user.departmentId ?? undefined);
+    const token = signToken(user.id, user.role, user.tokenVersion ?? 0, user.departmentId ?? undefined);
     setAuthCookie(res, token);
+    // Policy 4.2: Deliver JWT exclusively via HttpOnly cookie, never in JSON body
     res.json({
-      token,
       user: {
         id: user.id,
         name: user.name,
@@ -262,8 +295,8 @@ router.get('/me', authMiddleware, async (req: AuthRequest, res: Response, next: 
   }
 });
 
-// Change own password — all authenticated users
-router.post('/change-password', authMiddleware, async (req: AuthRequest, res: Response, next: NextFunction) => {
+// Change own password — all authenticated users (Policy 4.3 & 4.4: rate-limited + revokes all prior tokens)
+router.post('/change-password', passwordLimiter, authMiddleware, async (req: AuthRequest, res: Response, next: NextFunction) => {
   try {
     const { currentPassword, newPassword } = req.body;
 
@@ -285,11 +318,12 @@ router.post('/change-password', authMiddleware, async (req: AuthRequest, res: Re
     const passwordHash = await bcrypt.hash(newPassword, 10);
     await prisma.user.update({
       where: { id: req.userId },
-      data: { passwordHash },
+      data: { passwordHash, tokenVersion: { increment: 1 } },
     });
+    clearAuthCookie(res);
     logAudit({ userId: req.userId, action: 'PASSWORD_CHANGE', entityType: 'user', entityId: req.userId!, ...getRequestMeta(req) });
 
-    res.json({ message: 'Password changed successfully' });
+    res.json({ message: 'Password changed successfully. Please log in again.' });
   } catch (error) {
     next(error);
   }
@@ -313,7 +347,12 @@ router.post('/reset-password/:userId', passwordLimiter, authMiddleware, async (r
     const passwordHash = await bcrypt.hash(newPassword, 10);
     await prisma.user.update({
       where: { id: req.params.userId },
-      data: { passwordHash },
+      data: {
+        passwordHash,
+        tokenVersion: { increment: 1 },
+        failedLoginAttempts: 0,
+        lockedUntil: null,
+      },
     });
     logAudit({ userId: req.userId, action: 'PASSWORD_RESET', entityType: 'user', entityId: req.params.userId, changes: { targetEmail: targetUser.email }, ...getRequestMeta(req) });
 
@@ -360,13 +399,13 @@ router.post('/complete-initial-setup', authMiddleware, async (req: AuthRequest, 
         passwordHash,
         name: newName,
         initialSetupComplete: true,
+        tokenVersion: { increment: 1 },
       },
     });
 
-    const token = signToken(updatedUser.id, updatedUser.role, updatedUser.departmentId ?? undefined);
+    const token = signToken(updatedUser.id, updatedUser.role, updatedUser.tokenVersion ?? 1, updatedUser.departmentId ?? undefined);
     setAuthCookie(res, token);
     res.json({
-      token,
       user: {
         id: updatedUser.id,
         name: updatedUser.name,
@@ -381,9 +420,35 @@ router.post('/complete-initial-setup', authMiddleware, async (req: AuthRequest, 
   }
 });
 
-router.post('/logout', (req: Request, res: Response) => {
-  clearAuthCookie(res);
-  res.json({ message: 'Logged out' });
+// Policy 4.3: Server-side token revocation on logout by incrementing tokenVersion
+router.post('/logout', async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const bearerToken = req.headers.authorization?.split(' ')[1];
+    const cookieToken = req.cookies?.token as string | undefined;
+    const token = bearerToken || cookieToken;
+    if (token) {
+      try {
+        const decoded = jwt.verify(token, getJwtSecret(), {
+          algorithms: [JWT_ALGORITHM],
+          issuer: JWT_ISSUER,
+          audience: JWT_AUDIENCE,
+        }) as { userId: string };
+        if (decoded.userId) {
+          await prisma.user.update({
+            where: { id: decoded.userId },
+            data: { tokenVersion: { increment: 1 } },
+          });
+          logAudit({ userId: decoded.userId, action: 'LOGOUT', entityType: 'user', entityId: decoded.userId, ...getRequestMeta(req) });
+        }
+      } catch {
+        // Ignore invalid/expired tokens during logout; still clear cookie
+      }
+    }
+    clearAuthCookie(res);
+    res.json({ message: 'Logged out' });
+  } catch (error) {
+    next(error);
+  }
 });
 
 export default router;

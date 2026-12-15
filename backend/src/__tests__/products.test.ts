@@ -49,8 +49,13 @@ const adminUser = {
 
 const DEPT = 'dept-1';
 
-function signToken(userId: string, role: string) {
-  return jwt.sign({ userId, role }, JWT_SECRET, { expiresIn: '1h' });
+function signToken(userId: string, role: string, tv = 0) {
+  return jwt.sign({ userId, role, tv }, JWT_SECRET, {
+    algorithm: 'HS256',
+    expiresIn: '1h',
+    issuer: 'ims-api',
+    audience: 'ims-web',
+  });
 }
 
 const mockUserFQ     = () => prisma.user.findUnique as jest.Mock;

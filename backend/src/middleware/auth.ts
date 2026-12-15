@@ -17,6 +17,18 @@ function getJwtSecret(): string {
   return secret;
 }
 
+export const JWT_ALGORITHM: jwt.Algorithm = 'HS256';
+export const JWT_ISSUER = 'ims-api';
+export const JWT_AUDIENCE = 'ims-web';
+export const JWT_EXPIRY = '1h';
+
+export interface VerifiedTokenPayload {
+  userId: string;
+  role?: string;
+  departmentId?: string;
+  tv: number;
+}
+
 export { getJwtSecret };
 
 const NO_DEPARTMENT_ACCESS_ID = '__no_department_access__';
@@ -45,13 +57,24 @@ export const authMiddleware = async (req: AuthRequest, res: Response, next: Next
     const token = bearerToken || cookieToken;
     if (!token) return res.status(401).json({ error: 'No token provided' });
 
-    const decoded = jwt.verify(token, getJwtSecret()) as { userId: string };
+    const decoded = jwt.verify(token, getJwtSecret(), {
+      algorithms: [JWT_ALGORITHM],
+      issuer: JWT_ISSUER,
+      audience: JWT_AUDIENCE,
+    }) as VerifiedTokenPayload;
+
+    if (typeof decoded.tv !== 'number') {
+      return res.status(401).json({ error: 'Invalid token' });
+    }
+
     const user = await prisma.user.findUnique({
       where: { id: decoded.userId },
       select: {
         id: true,
         role: true,
         initialSetupComplete: true,
+        tokenVersion: true,
+        lockedUntil: true,
         adminDepartments: { select: { departmentId: true } },
         staffDepartments: { select: { departmentId: true } },
       },
@@ -59,6 +82,17 @@ export const authMiddleware = async (req: AuthRequest, res: Response, next: Next
 
     if (!user) {
       return res.status(401).json({ error: 'Invalid token' });
+    }
+
+    // Policy 4.3: Reject revoked tokens after logout, password change, or password reset
+    const currentVersion = user.tokenVersion ?? 0;
+    if (decoded.tv !== currentVersion) {
+      return res.status(401).json({ error: 'Session has been revoked. Please log in again.' });
+    }
+
+    // Policy 4.4: Reject tokens belonging to currently locked accounts
+    if (user.lockedUntil && user.lockedUntil > new Date()) {
+      return res.status(401).json({ error: 'Account is temporarily locked' });
     }
 
     req.userId = user.id;

@@ -40,8 +40,13 @@ const staffUser = {
   staffDepartments: [{ departmentId: 'dept-A' }],
 };
 
-function signToken(userId: string, role = 'staff') {
-  return jwt.sign({ userId, role }, JWT_SECRET, { expiresIn: '1h' });
+function signToken(userId: string, role = 'staff', tv = 0) {
+  return jwt.sign({ userId, role, tv }, JWT_SECRET, {
+    algorithm: 'HS256',
+    expiresIn: '1h',
+    issuer: 'ims-api',
+    audience: 'ims-web',
+  });
 }
 
 beforeEach(() => {
@@ -52,7 +57,7 @@ beforeEach(() => {
 
 // ── 1. Login returns a JWT ────────────────────────────────────────────────────
 describe('POST /api/auth/login', () => {
-  it('returns a JWT when credentials are valid', async () => {
+  it('sets an HttpOnly JWT cookie and omits raw token from JSON when credentials are valid', async () => {
     mockFindUnique.mockResolvedValue(staffUser);
     mockCompare.mockResolvedValue(true);
 
@@ -61,9 +66,20 @@ describe('POST /api/auth/login', () => {
       .send({ email: 'staff@test.local', password: 'password123' });
 
     expect(res.status).toBe(200);
-    expect(res.body).toHaveProperty('token');
-    const decoded = jwt.verify(res.body.token, JWT_SECRET) as any;
+    expect(res.body).not.toHaveProperty('token');
+    const rawSetCookie = res.headers['set-cookie'] as string[] | string | undefined;
+    const cookies = Array.isArray(rawSetCookie) ? rawSetCookie : rawSetCookie ? [rawSetCookie] : [];
+    const tokenCookie = cookies.find(c => c.startsWith('token='));
+    expect(tokenCookie).toBeDefined();
+    expect(tokenCookie).toMatch(/HttpOnly/i);
+    const rawJwt = tokenCookie!.split(';')[0].replace('token=', '');
+    const decoded = jwt.verify(rawJwt, JWT_SECRET, {
+      algorithms: ['HS256'],
+      issuer: 'ims-api',
+      audience: 'ims-web',
+    }) as any;
     expect(decoded.userId).toBe(staffUser.id);
+    expect(decoded.tv).toBe(0);
   });
 
   it('returns 401 when password is wrong', async () => {

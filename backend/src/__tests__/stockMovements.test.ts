@@ -44,8 +44,13 @@ import prisma from '../utils/prisma';
 const JWT_SECRET = process.env.JWT_SECRET!;
 const DEPT = 'dept-1';
 
-function signToken(userId: string) {
-  return jwt.sign({ userId }, JWT_SECRET, { expiresIn: '1h' });
+function signToken(userId: string, tv = 0) {
+  return jwt.sign({ userId, tv }, JWT_SECRET, {
+    algorithm: 'HS256',
+    expiresIn: '1h',
+    issuer: 'ims-api',
+    audience: 'ims-web',
+  });
 }
 
 const adminUser = {

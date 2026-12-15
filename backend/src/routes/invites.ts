@@ -125,46 +125,54 @@ router.post('/redeem', async (req: Request, res: Response, next: NextFunction) =
     const pwError = validatePassword(password);
     if (pwError) return res.status(400).json({ error: pwError });
 
-    // Validate and check invite
-    const invite = await prisma.inviteCode.findUnique({ where: { code } });
-    if (!invite) return res.status(404).json({ error: 'Invalid invite code' });
-    if (invite.usedAt) return res.status(400).json({ error: 'Invite already used' });
-    if (new Date() > invite.expiresAt) return res.status(400).json({ error: 'Invite expired' });
-
-    // Check if email already exists
-    const existingUser = await prisma.user.findUnique({ where: { email } });
-    if (existingUser) {
-      return res.status(400).json({ error: 'Email already registered' });
-    }
-
-    // Hash password
+    // Hash password before opening transaction
     const hashedPassword = await bcrypt.hash(password, 10);
 
-    // Create user with invite role
-    const user = await prisma.user.create({
-      data: {
-        name,
-        email,
-        passwordHash: hashedPassword,
-        role: invite.role as 'admin' | 'staff',
-        initialSetupComplete: true,
-      },
-    });
+    // Policy 4.5: Atomic single-use invite redemption + user creation inside a single transaction
+    const user = await prisma.$transaction(async (tx) => {
+      const now = new Date();
+      const invite = await tx.inviteCode.findUnique({ where: { code } });
+      if (!invite) throw Object.assign(new Error('Invalid invite code'), { status: 404 });
+      if (invite.usedAt) throw Object.assign(new Error('Invite already used'), { status: 409 });
+      if (now > invite.expiresAt) throw Object.assign(new Error('Invite expired'), { status: 400 });
 
-    // Mark invite as used
-    await prisma.inviteCode.update({
-      where: { id: invite.id },
-      data: {
-        usedAt: new Date(),
-        usedBy: user.id,
-      },
+      const existingUser = await tx.user.findUnique({ where: { email } });
+      if (existingUser) {
+        throw Object.assign(new Error('Email already registered'), { status: 400 });
+      }
+
+      const claimed = await tx.inviteCode.updateMany({
+        where: { id: invite.id, usedAt: null, expiresAt: { gt: now } },
+        data: { usedAt: now, usedBy: 'claiming' },
+      });
+      if (claimed.count !== 1) {
+        throw Object.assign(new Error('Invite already used'), { status: 409 });
+      }
+
+      const created = await tx.user.create({
+        data: {
+          name,
+          email,
+          passwordHash: hashedPassword,
+          role: invite.role as 'admin' | 'staff',
+          initialSetupComplete: true,
+        },
+      });
+
+      await tx.inviteCode.update({
+        where: { id: invite.id },
+        data: { usedBy: created.id },
+      });
+
+      return created;
     });
 
     res.status(201).json({
       message: 'Account created successfully',
       user: { id: user.id, name: user.name, email: user.email, role: user.role },
     });
-  } catch (error) {
+  } catch (error: any) {
+    if (error?.status) return res.status(error.status).json({ error: error.message });
     next(error);
   }
 });
