@@ -1,29 +1,40 @@
 import { Router, Response, NextFunction } from 'express';
 import prisma from '../utils/prisma';
 import { authMiddleware, AuthRequest } from '../middleware/auth';
+import { SAFE_PRODUCT_SUMMARY } from '../utils/projections';
 
 const router = Router();
 
+/**
+ * Policy 7.5: Build strict tenant-scoped filter for dashboard queries.
+ * Works identically for single-department selection AND 'all-departments' view
+ * so non-superadmin users never fall back to global unscoped queries.
+ */
+function getAllowedDepartmentIds(req: AuthRequest): string[] | null {
+  if (req.userRole === 'superadmin') return null; // Unscoped superadmin view
+  if (req.departmentId && req.departmentId !== 'all-departments') {
+    return [req.departmentId];
+  }
+  if (req.departmentIds && req.departmentIds.length > 0) {
+    return req.departmentIds;
+  }
+  return req.accessibleDepartmentIds && req.accessibleDepartmentIds.length > 0
+    ? req.accessibleDepartmentIds
+    : ['__no_department_access__'];
+}
+
+function buildStrictDeptFilter(allowedDeptIds: string[] | null): Record<string, any> {
+  if (allowedDeptIds === null) return {};
+  return allowedDeptIds.length === 1
+    ? { departmentId: allowedDeptIds[0] }
+    : { departmentId: { in: allowedDeptIds } };
+}
+
 router.get('/stats', authMiddleware, async (req: AuthRequest, res: Response, next: NextFunction) => {
   try {
-    let departmentFilter: any = {};
-    if (req.departmentIds && req.departmentIds.length > 0) {
-      departmentFilter = {
-        OR: [
-          { departmentId: { in: req.departmentIds } },
-          { departmentId: null },
-        ],
-      };
-    } else if (req.userRole === 'admin' && req.departmentId && req.departmentId !== 'all-departments') {
-      departmentFilter = { departmentId: req.departmentId };
-    } else if (req.userRole === 'staff' && req.departmentId) {
-      departmentFilter = { departmentId: req.departmentId };
-    }
-
-    const productFilter = Object.keys(departmentFilter).length > 0
-      ? { ...departmentFilter, pendingApproval: false }
-      : { pendingApproval: false };
-
+    const allowedDeptIds = getAllowedDepartmentIds(req);
+    const departmentFilter = buildStrictDeptFilter(allowedDeptIds);
+    const productFilter = { ...departmentFilter, pendingApproval: false };
     const stockDetailFilter = { product: { ...departmentFilter, pendingApproval: false } };
 
     const now = new Date();
@@ -32,8 +43,9 @@ router.get('/stats', authMiddleware, async (req: AuthRequest, res: Response, nex
     const threeMonthsAgo = new Date(now);
     threeMonthsAgo.setMonth(threeMonthsAgo.getMonth() - 3);
 
+    // Policy 7.5: Scope unassignedLocation lookup to authorized department(s)
     const unassignedLocation = await prisma.location.findFirst({
-      where: { name: { contains: 'unassigned', mode: 'insensitive' } },
+      where: { ...departmentFilter, name: { contains: 'unassigned', mode: 'insensitive' } },
       select: { id: true },
     });
 
@@ -138,15 +150,18 @@ router.get('/stats', authMiddleware, async (req: AuthRequest, res: Response, nex
     const itemsForRepair = (statusMap['under-repair'] || 0) + (statusMap['repair'] || 0) + (statusMap['damaged'] || 0);
     const itemsLost      = statusMap['lost'] || 0;
 
-    // Pending requests — admin/superadmin only
+    // Policy 7.5: Scope ALL pending request counts strictly to allowedDeptIds (including under all-departments)
     let pendingRequestsCount = 0;
     if (req.userRole !== 'staff') {
-      const deptId = req.departmentId && req.departmentId !== 'all-departments' ? req.departmentId : null;
+      const staffRequesterFilter = allowedDeptIds === null
+        ? {}
+        : { requester: { staffDepartments: { some: { departmentId: { in: allowedDeptIds } } } } };
+
       const [r1, r2, r3, r4] = await Promise.all([
-        prisma.importRequest.count({ where: { status: 'pending', ...(deptId ? { departmentId: deptId } : {}) } }),
-        prisma.deleteRequest.count({ where: { status: 'pending' } }),
-        prisma.passwordChangeRequest.count({ where: { status: 'pending' } }),
-        prisma.editRequest.count({ where: { status: 'pending', ...(deptId ? { product: { departmentId: deptId } } : {}) } }),
+        prisma.importRequest.count({ where: { status: 'pending', ...departmentFilter } }),
+        prisma.deleteRequest.count({ where: { status: 'pending', ...staffRequesterFilter } }),
+        prisma.passwordChangeRequest.count({ where: { status: 'pending', ...staffRequesterFilter } }),
+        prisma.editRequest.count({ where: { status: 'pending', ...(allowedDeptIds === null ? {} : { product: departmentFilter }) } }),
       ]);
       pendingRequestsCount = r1 + r2 + r3 + r4;
     }
@@ -176,6 +191,7 @@ router.get('/stats', authMiddleware, async (req: AuthRequest, res: Response, nex
         count: g._count.id,
       }));
 
+    res.setHeader('Cache-Control', 'no-store');
     res.json({
       totalProducts,
       totalStock: totalStock._sum.currentStock || 0,
@@ -202,23 +218,13 @@ router.get('/stats', authMiddleware, async (req: AuthRequest, res: Response, nex
 
 router.get('/recent-movements', authMiddleware, async (req: AuthRequest, res: Response, next: NextFunction) => {
   try {
-    let departmentFilter: any = {};
-    if (req.departmentIds && req.departmentIds.length > 0) {
-      departmentFilter = {
-        OR: [
-          { departmentId: { in: req.departmentIds } },
-          { departmentId: null },
-        ],
-      };
-    } else if (req.userRole === 'admin' && req.departmentId && req.departmentId !== 'all-departments') {
-      departmentFilter = { departmentId: req.departmentId };
-    } else if (req.userRole === 'staff' && req.departmentId) {
-      departmentFilter = { departmentId: req.departmentId };
-    }
+    const allowedDeptIds = getAllowedDepartmentIds(req);
+    const departmentFilter = buildStrictDeptFilter(allowedDeptIds);
 
+    // Policy 7.2: Use SAFE_PRODUCT_SUMMARY instead of unfiltered product: true
     const movements = await prisma.stockMovement.findMany({
       include: {
-        items: { include: { product: true } },
+        items: { include: { product: { select: SAFE_PRODUCT_SUMMARY } } },
         user: { select: { name: true } },
       },
       where: {
@@ -234,6 +240,7 @@ router.get('/recent-movements', authMiddleware, async (req: AuthRequest, res: Re
       products: m.items.map(item => item.product.name).join(', '),
     }));
 
+    res.setHeader('Cache-Control', 'no-store');
     res.json(formatted);
   } catch (error) {
     next(error);
@@ -244,29 +251,34 @@ router.get('/recent-requests', authMiddleware, async (req: AuthRequest, res: Res
   try {
     if (req.userRole === 'staff') return res.json([]);
 
-    const deptId = req.departmentId && req.departmentId !== 'all-departments' ? req.departmentId : null;
+    const allowedDeptIds = getAllowedDepartmentIds(req);
+    const departmentFilter = buildStrictDeptFilter(allowedDeptIds);
+    const staffRequesterFilter = allowedDeptIds === null
+      ? {}
+      : { requester: { staffDepartments: { some: { departmentId: { in: allowedDeptIds } } } } };
 
+    // Policy 7.5: Strictly scope all 4 request feeds to authorized departments
     const [imports, deletes, passwords, edits] = await Promise.all([
       prisma.importRequest.findMany({
-        where: { status: 'pending', ...(deptId ? { departmentId: deptId } : {}) },
+        where: { status: 'pending', ...departmentFilter },
         include: { submitter: { select: { name: true } } },
         orderBy: { createdAt: 'desc' },
         take: 5,
       }),
       prisma.deleteRequest.findMany({
-        where: { status: 'pending' },
+        where: { status: 'pending', ...staffRequesterFilter },
         include: { requester: { select: { name: true } } },
         orderBy: { createdAt: 'desc' },
         take: 5,
       }),
       prisma.passwordChangeRequest.findMany({
-        where: { status: 'pending' },
+        where: { status: 'pending', ...staffRequesterFilter },
         include: { requester: { select: { name: true } } },
         orderBy: { createdAt: 'desc' },
         take: 5,
       }),
       prisma.editRequest.findMany({
-        where: { status: 'pending', ...(deptId ? { product: { departmentId: deptId } } : {}) },
+        where: { status: 'pending', ...(allowedDeptIds === null ? {} : { product: departmentFilter }) },
         include: { requester: { select: { name: true } }, product: { select: { name: true } } },
         orderBy: { createdAt: 'desc' },
         take: 5,
@@ -274,13 +286,14 @@ router.get('/recent-requests', authMiddleware, async (req: AuthRequest, res: Res
     ]);
 
     const combined = [
-      ...imports.map(r => ({ id: r.id, type: 'import',   label: r.label || r.requestNo || 'CSV Import',  requesterName: r.submitter.name,  createdAt: r.createdAt.toISOString() })),
-      ...deletes.map(r => ({ id: r.id, type: 'delete',   label: r.entityName,                            requesterName: r.requester.name,  createdAt: r.createdAt.toISOString() })),
-      ...passwords.map(r => ({ id: r.id, type: 'password', label: 'Password Reset',                     requesterName: r.requester.name,  createdAt: r.createdAt.toISOString() })),
-      ...edits.map(r => ({ id: r.id, type: 'edit',       label: r.product.name,                         requesterName: r.requester.name,  createdAt: r.createdAt.toISOString() })),
+      ...imports.map(r => ({ id: r.id, type: 'import',   label: r.label || r.requestNo || 'CSV Import', requesterName: r.submitter.name, createdAt: r.createdAt.toISOString() })),
+      ...deletes.map(r => ({ id: r.id, type: 'delete',   label: r.entityName,                           requesterName: r.requester.name, createdAt: r.createdAt.toISOString() })),
+      ...passwords.map(r => ({ id: r.id, type: 'password', label: 'Password Reset',                     requesterName: r.requester.name, createdAt: r.createdAt.toISOString() })),
+      ...edits.map(r => ({ id: r.id, type: 'edit',       label: r.product.name,                         requesterName: r.requester.name, createdAt: r.createdAt.toISOString() })),
     ];
 
     combined.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+    res.setHeader('Cache-Control', 'no-store');
     res.json(combined.slice(0, 8));
   } catch (error) {
     next(error);

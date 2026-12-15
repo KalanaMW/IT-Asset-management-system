@@ -4,6 +4,7 @@ import prisma from '../utils/prisma';
 import { AuthRequest, canAccessDepartment } from '../middleware/auth';
 import { logAudit } from '../utils/audit';
 import { generateStockId } from '../utils/idGenerator';
+import { SAFE_USER_SELECT } from '../utils/projections';
 
 const router = Router();
 
@@ -109,8 +110,8 @@ router.get('/product/:productId', async (req: AuthRequest, res: Response, next: 
     const product = await prisma.product.findUnique({ where: { id: productId } });
     if (!product) return res.status(404).json({ error: 'Product not found' });
 
-    // Check department access
-    if (req.departmentId && product.departmentId !== req.departmentId && product.departmentId !== null) {
+    // Policy 7.1: Enforce department access for both single and multi-department users
+    if (!canAccessDepartment(req, product.departmentId)) {
       return res.status(403).json({ error: 'Access denied' });
     }
 
@@ -128,11 +129,22 @@ router.get('/product/:productId', async (req: AuthRequest, res: Response, next: 
 
 router.get('/:id/deployment', async (req: AuthRequest, res: Response, next: NextFunction) => {
   try {
+    // Policy 7.1: Verify caller is authorized for this stock item's department before exposing GPS/deployment data
+    const stockDetail = await prisma.stockDetail.findUnique({
+      where: { id: req.params.id },
+      select: { id: true, product: { select: { departmentId: true } } },
+    });
+    if (!stockDetail) return res.status(404).json({ error: 'Stock detail not found' });
+    if (!canAccessDepartment(req, stockDetail.product.departmentId)) {
+      return res.status(403).json({ error: 'Access denied' });
+    }
+
     const record = await prisma.deployedStock.findFirst({
       where: { inventoryItemId: req.params.id },
       orderBy: { createdAt: 'desc' },
       select: { deploymentAddress: true, deploymentSiteName: true, deploymentLatitude: true, deploymentLongitude: true, deployedToName: true },
     });
+    res.setHeader('Cache-Control', 'no-store');
     res.json(record || null);
   } catch (error) {
     next(error);
@@ -143,7 +155,11 @@ router.get('/:id/deployment', async (req: AuthRequest, res: Response, next: Next
 router.get('/by-status/:status', async (req: AuthRequest, res: Response, next: NextFunction) => {
   try {
     const where: any = { currentStatus: req.params.status };
-    if (req.departmentId) where.product = { departmentId: req.departmentId };
+    if (req.departmentIds && req.departmentIds.length > 0) {
+      where.product = { departmentId: { in: req.departmentIds } };
+    } else if (req.departmentId) {
+      where.product = { departmentId: req.departmentId };
+    }
     const items = await prisma.stockDetail.findMany({
       where,
       select: { id: true, stockId: true, productId: true, currentStatus: true, currentLocationId: true, currentLocation: { select: { name: true } }, assetTag: true },
@@ -189,7 +205,7 @@ router.get('/:id/movements', async (req: AuthRequest, res: Response, next: NextF
     const movements = await prisma.stockMovementItem.findMany({
       where: { stockDetailId: req.params.id },
       include: {
-        movement: { include: { user: true } },
+        movement: { include: { user: { select: SAFE_USER_SELECT } } },
         fromLocation: true,
         toLocation: true,
       },

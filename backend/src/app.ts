@@ -2,7 +2,12 @@ import express, { Request, Response, NextFunction } from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
 import cookieParser from 'cookie-parser';
-import { authMiddleware, requireDepartmentScopedWriteAccess, requireSpecificDepartmentForWrite } from './middleware/auth';
+import {
+  authMiddleware,
+  requireDepartmentScopedWriteAccess,
+  requireSpecificDepartmentForWrite,
+  requireDepartmentScopeOnRead,
+} from './middleware/auth';
 import { authLimiter, dangerLimiter } from './middleware/rateLimiter';
 import { requestLogger } from './middleware/requestLogger';
 import authRoutes from './routes/auth';
@@ -57,13 +62,13 @@ app.use(express.urlencoded({ extended: true, limit: '50mb' }));
 app.use('/api/auth', authRoutes);
 app.use('/api/invites', authLimiter, invitesRoutes);
 
-app.use('/api/products', authMiddleware, requireDepartmentScopedWriteAccess, productsRoutes);
-app.use('/api/categories', authMiddleware, requireDepartmentScopedWriteAccess, categoriesRoutes);
-app.use('/api/locations', authMiddleware, requireDepartmentScopedWriteAccess, locationsRoutes);
-app.use('/api/stock-movements', authMiddleware, requireDepartmentScopedWriteAccess, stockMovementsRoutes);
-app.use('/api/stock-details', authMiddleware, requireDepartmentScopedWriteAccess, stockDetailsRoutes);
-app.use('/api/floor-plans', authMiddleware, requireSpecificDepartmentForWrite, floorPlansRoutes);
-app.use('/api/dashboard', authMiddleware, dashboardRoutes);
+app.use('/api/products', authMiddleware, requireDepartmentScopeOnRead, requireDepartmentScopedWriteAccess, productsRoutes);
+app.use('/api/categories', authMiddleware, requireDepartmentScopeOnRead, requireDepartmentScopedWriteAccess, categoriesRoutes);
+app.use('/api/locations', authMiddleware, requireDepartmentScopeOnRead, requireDepartmentScopedWriteAccess, locationsRoutes);
+app.use('/api/stock-movements', authMiddleware, requireDepartmentScopeOnRead, requireDepartmentScopedWriteAccess, stockMovementsRoutes);
+app.use('/api/stock-details', authMiddleware, requireDepartmentScopeOnRead, requireDepartmentScopedWriteAccess, stockDetailsRoutes);
+app.use('/api/floor-plans', authMiddleware, requireDepartmentScopeOnRead, requireSpecificDepartmentForWrite, floorPlansRoutes);
+app.use('/api/dashboard', authMiddleware, requireDepartmentScopeOnRead, dashboardRoutes);
 app.use('/api/audit-logs', authMiddleware, auditLogsRoutes);
 app.use('/api/users', authMiddleware, usersRoutes);
 app.use('/api/departments', authMiddleware, departmentsRoutes);

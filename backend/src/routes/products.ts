@@ -287,7 +287,8 @@ function applyDateAddedFilter(where: any, dateAdded: string): void {
 function applyProductQueryFilters(base: Record<string, any>, query: Record<string, string | undefined>): Record<string, any> {
   const where: any = { ...base };
   const { search, categoryId, locationId, status, unit, source, csvImportId, stockStatus, departmentId, dataQuality, priceStatus, dateAdded } = query;
-  if (departmentId && !base.departmentId) where.departmentId = departmentId;
+  // Policy 7.1: Only apply ?departmentId= if not overriding a tenant filter (already verified by requireDepartmentScopeOnRead)
+  if (departmentId && !base.departmentId && !base.OR) where.departmentId = departmentId;
   if (search) where.AND = [...(where.AND || []), { OR: [{ name: { contains: search, mode: 'insensitive' } }, { sku: { contains: search, mode: 'insensitive' } }] }];
   if (categoryId) where.categoryId = categoryId;
   if (locationId === '__UNASSIGNED__') {
@@ -755,10 +756,17 @@ router.post('/:id/unarchive', async (req: AuthRequest, res: Response, next: Next
   }
 });
 
-// Export products as CSV
+// Export products as CSV — Policy 7.3: superadmin only (admins must use /api/export-requests)
 router.get('/export/csv', async (req: AuthRequest, res: Response, next: NextFunction) => {
   try {
+    if (req.userRole !== 'superadmin') {
+      return res.status(403).json({
+        error: 'Direct CSV export requires superadmin role. Submit an export request via /api/export-requests.',
+      });
+    }
+    const qDepartmentId = req.query.departmentId as string | undefined;
     const products = await prisma.product.findMany({
+      where: qDepartmentId ? { departmentId: qDepartmentId, pendingApproval: false } : { pendingApproval: false },
       select: {
         id: true,
         sku: true,
@@ -781,6 +789,8 @@ router.get('/export/csv', async (req: AuthRequest, res: Response, next: NextFunc
     const csv = jsonToCsv(products);
     res.setHeader('Content-Type', 'text/csv');
     res.setHeader('Content-Disposition', 'attachment; filename="products.csv"');
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
     res.send(csv);
   } catch (error) {
     next(error);
