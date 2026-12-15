@@ -534,6 +534,9 @@ router.post('/bulk', async (req: AuthRequest, res: Response, next: NextFunction)
   if (!Array.isArray(rows) || rows.length === 0) {
     return res.status(400).json({ error: 'No products provided' });
   }
+  if (rows.length > 500) {
+    return res.status(400).json({ error: 'Bulk product creation exceeds maximum 500 items per request' });
+  }
 
   const results: Array<{ index: number; success: boolean; name?: string; error?: string }> = [];
 
@@ -795,6 +798,9 @@ router.post('/import/csv', async (req: AuthRequest, res: Response, next: NextFun
     }
 
     const rows = csvToJson<Record<string, string>>(req.body.csv);
+    if (rows.length > 5000) {
+      return res.status(400).json({ error: 'CSV import exceeds maximum 5,000 rows per request' });
+    }
     const fileName = req.body.fileName || null;
     const created = [];
     const errors = [];

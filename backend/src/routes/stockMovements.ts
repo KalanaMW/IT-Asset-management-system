@@ -997,6 +997,9 @@ router.post('/import/csv', async (req: AuthRequest, res: Response, next: NextFun
     }
 
     const rows = csvToJson<Record<string, string>>(req.body.csv);
+    if (rows.length > 5000) {
+      return res.status(400).json({ error: 'CSV import exceeds maximum 5,000 rows per request' });
+    }
     const created = [];
     const errors = [];
     const { generateMovementNo } = await import('../utils/idGenerator.js');
