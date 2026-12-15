@@ -1,9 +1,27 @@
+import crypto from 'crypto';
 import { Router, Response, NextFunction } from 'express';
 import prisma from '../utils/prisma';
 import { AuthRequest, canAccessDepartment } from '../middleware/auth';
 import { logAudit } from '../utils/audit';
 import { csvToJson, jsonToCsv } from '../utils/csv';
 import { generateStockId, generateMovementNo, generateSku, generateRequestNo } from '../utils/idGenerator';
+import { validateBody } from '../middleware/validate';
+import {
+  createProductSchema,
+  updateProductSchema,
+  bulkProductsSchema,
+  VALID_PRODUCT_STATUSES,
+  MAX_STOCK_QTY,
+  MAX_UNIT_PRICE,
+} from '../schemas/inventorySchemas';
+
+// Policy 5.4: Restrict direct product mutations to department admins
+function requireAdminForDirectWrite(req: AuthRequest, res: Response, next: NextFunction) {
+  if (req.userRole !== 'admin') {
+    return res.status(403).json({ error: 'Only department admins may directly create or modify products' });
+  }
+  return next();
+}
 
 function padCsvNumber(n: number): string {
   return String(n).padStart(6, '0');
@@ -102,7 +120,7 @@ async function attachLiveProductLocations(products: any[]) {
   });
 }
 
-async function createOpeningStockForProduct(product: any, quantity: number, locationId: string | null, req: AuthRequest) {
+async function createOpeningStockForProduct(product: any, quantity: number, locationId: string | null, req: AuthRequest, db: any = prisma) {
   if (quantity <= 0) return;
 
   const movementNo = await generateMovementNo();
@@ -110,7 +128,7 @@ async function createOpeningStockForProduct(product: any, quantity: number, loca
 
   for (let i = 0; i < quantity; i++) {
     const stockId = await generateStockId();
-    const detail = await prisma.stockDetail.create({
+    const detail = await db.stockDetail.create({
       data: {
         stockId,
         productId: product.id,
@@ -121,7 +139,7 @@ async function createOpeningStockForProduct(product: any, quantity: number, loca
     stockDetails.push(detail);
   }
 
-  await prisma.stockMovement.create({
+  await db.stockMovement.create({
     data: {
       movementNo,
       movementType: 'opening_stock',
@@ -528,129 +546,146 @@ router.get('/:id/movements', async (req: AuthRequest, res: Response, next: NextF
   }
 });
 
-// Bulk create products
-router.post('/bulk', async (req: AuthRequest, res: Response, next: NextFunction) => {
-  const { products: rows } = req.body;
-  if (!Array.isArray(rows) || rows.length === 0) {
-    return res.status(400).json({ error: 'No products provided' });
-  }
+// Bulk create products — strict validation, department ownership checks, transactional opening stock & approval gating (Policy 5.1, 5.2, 5.4, 5.5)
+router.post('/bulk', requireAdminForDirectWrite, validateBody(bulkProductsSchema), async (req: AuthRequest, res: Response, next: NextFunction) => {
+  try {
+    const { products: rows } = req.body;
+    const results: Array<{ index: number; success: boolean; name?: string; error?: string }> = [];
+    const createdIds: string[] = [];
 
-  const results: Array<{ index: number; success: boolean; name?: string; error?: string }> = [];
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      try {
+        const name = row.name.trim();
+        await verifyCategoryAccess(row.categoryId, req);
+        await verifyLocationAccess(row.locationId, req);
 
-  for (let i = 0; i < rows.length; i++) {
-    const row = rows[i];
-    try {
-      const name = (row.name || '').trim();
-      if (!name) {
-        results.push({ index: i, success: false, error: 'Product name is required' });
-        continue;
-      }
-
-      let sku = (row.sku || '').trim();
-      if (!sku) {
-        sku = await generateSku();
-      } else {
-        const existing = await prisma.product.findFirst({ where: { sku } });
-        if (existing) {
-          results.push({ index: i, success: false, name, error: `SKU "${sku}" already exists` });
-          continue;
+        let sku = (row.sku || '').trim();
+        if (!sku) {
+          sku = await generateSku();
+        } else {
+          const existing = await prisma.product.findFirst({ where: { sku } });
+          if (existing) {
+            results.push({ index: i, success: false, name, error: `SKU "${sku}" already exists` });
+            continue;
+          }
         }
+
+        const quantity = row.quantity !== undefined && row.quantity !== '' ? Number(row.quantity) : 0;
+        const product = await prisma.$transaction(async (tx) => {
+          const created = await tx.product.create({
+            data: {
+              sku,
+              name,
+              description: row.description || null,
+              categoryId: row.categoryId,
+              locationId: row.locationId || null,
+              unit: row.unit || 'pcs',
+              currentStock: quantity,
+              lowStockThreshold: row.lowStockThreshold !== undefined && row.lowStockThreshold !== '' ? Number(row.lowStockThreshold) : 10,
+              supplier: row.supplier || null,
+              unitPrice: row.unitPrice !== undefined && row.unitPrice !== null && row.unitPrice !== '' ? Number(row.unitPrice) : null,
+              status: 'active',
+              notes: row.notes || null,
+              departmentId: req.departmentId || null,
+              pendingApproval: true,
+            },
+          });
+          if (quantity > 0) {
+            await createOpeningStockForProduct(created, quantity, row.locationId || null, req, tx);
+          }
+          return created;
+        });
+
+        createdIds.push(product.id);
+        await logAudit({
+          userId: req.userId,
+          action: 'CREATE',
+          entityType: 'product',
+          entityId: product.id,
+          changes: { sku, name, quantity, pendingApproval: true },
+        });
+
+        results.push({ index: i, success: true, name });
+      } catch (err: unknown) {
+        results.push({ index: i, success: false, error: err instanceof Error ? err.message : 'Unexpected error' });
       }
+    }
 
-      const quantity = Math.max(0, parseInt(row.quantity) || 0);
-
-      const product = await prisma.product.create({
+    if (createdIds.length > 0) {
+      const requestNo = await generateRequestNo();
+      await prisma.importRequest.create({
         data: {
-          sku,
-          name,
-          description: row.description || null,
-          categoryId: row.categoryId || null,
-          unit: row.unit || 'pcs',
-          currentStock: quantity,
-          lowStockThreshold: parseInt(row.lowStockThreshold) || 10,
-          supplier: row.supplier || null,
-          unitPrice: parseFloat(row.unitPrice) || 0,
-          status: 'active',
-          notes: row.notes || null,
+          requestNo,
+          type: 'product_add',
+          status: 'pending',
+          productIds: createdIds,
+          label: `Bulk product add (${createdIds.length} items)`,
+          submittedBy: req.userId!,
           departmentId: req.departmentId || null,
+          expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
         },
       });
-
-      if (quantity > 0) {
-        await createOpeningStockForProduct(product, quantity, row.locationId || null, req);
-      }
-
-      await logAudit({
-        userId: req.userId,
-        action: 'CREATE',
-        entityType: 'product',
-        entityId: product.id,
-        changes: { sku, name, quantity },
-      });
-
-      results.push({ index: i, success: true, name });
-    } catch (err: unknown) {
-      results.push({ index: i, success: false, error: err instanceof Error ? err.message : 'Unexpected error' });
     }
-  }
 
-  const successCount = results.filter(r => r.success).length;
-  const errorCount = results.filter(r => !r.success).length;
-  res.json({ successCount, errorCount, results });
+    const successCount = results.filter(r => r.success).length;
+    const errorCount = results.filter(r => !r.success).length;
+    res.json({ successCount, errorCount, results });
+  } catch (error) {
+    next(error);
+  }
 });
 
-// Create product
-router.post('/', async (req: AuthRequest, res: Response, next: NextFunction) => {
+// Create product — atomic transactional product + opening stock + approval request (Policy 5.1, 5.2, 5.4)
+router.post('/', requireAdminForDirectWrite, validateBody(createProductSchema), async (req: AuthRequest, res: Response, next: NextFunction) => {
   try {
-    const validationError = validateProductWrite(req.body as ProductWriteBody, true);
     const { sku, name, description, categoryId, locationId, unit, currentStock, lowStockThreshold, supplier, unitPrice, status, expiryDate, leadTimeDays, notes } = req.body;
-    if (validationError) return res.status(400).json({ error: validationError });
     const generatedSku = sku || await generateSku();
 
     await verifyCategoryAccess(categoryId, req);
     await verifyLocationAccess(locationId, req);
 
-    const product = await prisma.product.create({
-      data: {
-        sku: generatedSku, name, description, categoryId,
-        locationId: locationId || null, departmentId: req.departmentId,
-        unit: unit || 'pcs', currentStock: currentStock || 0, lowStockThreshold: lowStockThreshold || 10,
-        supplier: supplier || null,
-        unitPrice: unitPrice !== null && unitPrice !== undefined && unitPrice !== '' ? parseFloat(unitPrice) : null,
-        status: status || 'active',
-        expiryDate: expiryDate && expiryDate !== '' ? new Date(expiryDate) : null,
-        leadTimeDays: leadTimeDays !== null && leadTimeDays !== undefined && leadTimeDays !== '' ? Number.parseInt(leadTimeDays) : null,
-        notes: notes || null, source: 'manual',
-      },
-      include: { category: true, location: true, department: true },
-    });
-
-    // Create opening stock movement if currentStock > 0
-    const stockValue = parseInt(currentStock) || 0;
-
-    if (stockValue > 0) {
-      try {
-        await createOpeningStockForProduct(product, stockValue, locationId || null, req);
-      } catch {
-        // Opening stock failure does not abort product creation
-      }
-    }
-
-    await logAudit({ userId: req.userId, action: 'CREATE', entityType: 'product', entityId: product.id, changes: { name, sku, currentStock } });
-
+    const stockValue = currentStock !== undefined && currentStock !== '' ? Number(currentStock) : 0;
     const requestNo = await generateRequestNo();
-    await prisma.importRequest.create({
-      data: {
-        requestNo,
-        type: 'product_add',
-        status: 'pending',
-        productIds: [product.id],
-        label: `Added product: ${product.name} (${product.sku})`,
-        submittedBy: req.userId!,
-        departmentId: req.departmentId || null,
-        expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
-      },
+
+    // Policy 5.2: Wrap product creation, opening stock, and ImportRequest in one atomic transaction (no swallowed errors)
+    const product = await prisma.$transaction(async (tx) => {
+      const created = await tx.product.create({
+        data: {
+          sku: generatedSku, name, description, categoryId,
+          locationId: locationId || null, departmentId: req.departmentId,
+          unit: unit || 'pcs', currentStock: stockValue, lowStockThreshold: lowStockThreshold ?? 10,
+          supplier: supplier || null,
+          unitPrice: unitPrice !== null && unitPrice !== undefined && unitPrice !== '' ? Number(unitPrice) : null,
+          status: status || 'active',
+          expiryDate: expiryDate && expiryDate !== '' ? new Date(expiryDate) : null,
+          leadTimeDays: leadTimeDays !== null && leadTimeDays !== undefined && leadTimeDays !== '' ? Number(leadTimeDays) : null,
+          notes: notes || null, source: 'manual', pendingApproval: true,
+        },
+        include: { category: true, location: true, department: true },
+      });
+
+      if (stockValue > 0) {
+        await createOpeningStockForProduct(created, stockValue, locationId || null, req, tx);
+      }
+
+      await tx.importRequest.create({
+        data: {
+          requestNo,
+          type: 'product_add',
+          status: 'pending',
+          productIds: [created.id],
+          label: `Added product: ${created.name} (${created.sku})`,
+          submittedBy: req.userId!,
+          departmentId: req.departmentId || null,
+          expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
+        },
+      });
+
+      return created;
     });
+
+    await logAudit({ userId: req.userId, action: 'CREATE', entityType: 'product', entityId: product.id, changes: { name, sku: generatedSku, currentStock: stockValue } });
 
     res.status(201).json({
       ...product,
@@ -662,8 +697,8 @@ router.post('/', async (req: AuthRequest, res: Response, next: NextFunction) => 
   }
 });
 
-// Update product — currentStock excluded; use stock movements to change stock levels
-router.put('/:id', async (req: AuthRequest, res: Response, next: NextFunction) => {
+// Update product — strict schema rejects currentStock/departmentId mass-assignment (Policy 5.1 & 5.4)
+router.put('/:id', requireAdminForDirectWrite, validateBody(updateProductSchema), async (req: AuthRequest, res: Response, next: NextFunction) => {
   try {
     const existing = await prisma.product.findUnique({ where: { id: req.params.id } });
     if (!existing) return res.status(404).json({ error: 'Product not found' });
@@ -787,114 +822,132 @@ router.get('/export/csv', async (req: AuthRequest, res: Response, next: NextFunc
   }
 });
 
-// Import products from CSV
-router.post('/import/csv', async (req: AuthRequest, res: Response, next: NextFunction) => {
+// Import products from CSV — staged with SHA-256 digest; bans client row.id cross-department overwrite (Policy 5.5)
+// (Debug route POST /:id/create-opening-stock removed per Policy 5.2)
+router.post('/import/csv', requireAdminForDirectWrite, async (req: AuthRequest, res: Response, next: NextFunction) => {
   try {
-    if (!req.body.csv) {
+    if (typeof req.body.csv !== 'string' || !req.body.csv.trim()) {
       return res.status(400).json({ error: 'CSV data required' });
     }
 
     const rows = csvToJson<Record<string, string>>(req.body.csv);
-    const fileName = req.body.fileName || null;
-    const created = [];
-    const errors = [];
+    if (rows.length === 0) {
+      return res.status(400).json({ error: 'CSV contains no data rows' });
+    }
+    if (rows.length > 5000) {
+      return res.status(400).json({ error: 'CSV import exceeds maximum 5,000 rows' });
+    }
 
+    const fileName = req.body.fileName || null;
+    const stagedRows: Array<Record<string, unknown>> = [];
+    const errors: Array<{ row: number; error: string }> = [];
     const now = new Date();
-    const { csvImportId, startNumber } = await allocateCsvRange(rows.length);
+    const { csvImportId } = await allocateCsvRange(rows.length);
 
     for (let i = 0; i < rows.length; i++) {
-      const assignedId = `csv-${padCsvNumber(startNumber + i)}`;
+      const row = rows[i];
       try {
-        created.push(await processImportRow(rows[i], req, csvImportId, assignedId));
+        // Policy 5.5: Prohibit client-supplied primary key IDs to prevent cross-department overwrites
+        if (row.id && row.id.trim() !== '') {
+          throw new Error('Client-supplied product id is prohibited in CSV imports');
+        }
+        const name = (row.name || '').trim();
+        if (!name || name.length > 200) {
+          throw new Error('name must be a non-empty string under 200 characters');
+        }
+        const categoryId = await resolveImportCategoryId(row, req);
+        const locationId = await resolveImportLocationId(row, req);
+
+        const stock = row.currentStock !== undefined && row.currentStock !== '' ? Number(row.currentStock) : 0;
+        if (!Number.isInteger(stock) || stock < 0 || stock > MAX_STOCK_QTY) {
+          throw new Error(`currentStock must be an integer between 0 and ${MAX_STOCK_QTY}`);
+        }
+        const threshold = row.lowStockThreshold !== undefined && row.lowStockThreshold !== '' ? Number(row.lowStockThreshold) : 10;
+        if (!Number.isInteger(threshold) || threshold < 0 || threshold > MAX_STOCK_QTY) {
+          throw new Error(`lowStockThreshold must be an integer between 0 and ${MAX_STOCK_QTY}`);
+        }
+        const price = row.unitPrice !== undefined && row.unitPrice !== '' ? Number(row.unitPrice) : null;
+        if (price !== null && (!Number.isFinite(price) || price < 0 || price > MAX_UNIT_PRICE)) {
+          throw new Error(`unitPrice must be between 0 and ${MAX_UNIT_PRICE}`);
+        }
+        const status = (row.status || 'active').trim();
+        if (!VALID_PRODUCT_STATUSES.includes(status as any)) {
+          throw new Error(`Invalid status "${status}"`);
+        }
+        const leadTime = row.leadTimeDays !== undefined && row.leadTimeDays !== '' ? Number(row.leadTimeDays) : null;
+        if (leadTime !== null && (!Number.isInteger(leadTime) || leadTime < 0 || leadTime > 3650)) {
+          throw new Error('leadTimeDays must be an integer between 0 and 3650');
+        }
+
+        stagedRows.push({
+          sku: row.sku?.trim() || '',
+          name,
+          description: row.description || null,
+          categoryId,
+          locationId,
+          departmentId: req.departmentId || null,
+          unit: row.unit || 'pcs',
+          currentStock: stock,
+          lowStockThreshold: threshold,
+          supplier: row.supplier || null,
+          unitPrice: price,
+          status,
+          expiryDate: row.expiryDate ? new Date(row.expiryDate).toISOString() : null,
+          leadTimeDays: leadTime,
+          notes: row.notes || null,
+          csvImportId,
+        });
       } catch (err: any) {
         errors.push({ row: i + 1, error: err.message });
       }
     }
 
-    if (created.length > 0) {
-      const batchRequestNo = await generateRequestNo();
-      await prisma.importRequest.create({
-        data: {
-          requestNo: batchRequestNo,
-          type: 'csv_import',
-          status: 'pending',
-          productIds: created.map((p: { id: string }) => p.id),
-          csvImportId,
-          label: `Item Imported CSV — ${fileName || 'import'} — ${now.toISOString().slice(0, 10)}`,
-          submittedBy: req.userId!,
-          departmentId: req.departmentId,
-          expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
-        },
+    if (stagedRows.length === 0) {
+      return res.status(400).json({
+        staged: 0,
+        csvImportId,
+        errors,
+        error: 'No valid CSV rows to stage for approval',
       });
     }
 
-    res.json({
-      created: created.length,
+    const stagedPayload = JSON.stringify(stagedRows);
+    const payloadSha256 = crypto.createHash('sha256').update(stagedPayload, 'utf8').digest('hex');
+    const batchRequestNo = await generateRequestNo();
+    const importRequest = await prisma.importRequest.create({
+      data: {
+        requestNo: batchRequestNo,
+        type: 'csv_import',
+        status: 'pending',
+        productIds: [],
+        csvImportId,
+        stagedPayload,
+        payloadSha256,
+        label: `Item Imported CSV — ${fileName || 'import'} — ${now.toISOString().slice(0, 10)}`,
+        submittedBy: req.userId!,
+        departmentId: req.departmentId || null,
+        expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
+      },
+    });
+
+    await logAudit({
+      userId: req.userId,
+      action: 'CSV_IMPORT_STAGE',
+      entityType: 'import_request',
+      entityId: importRequest.id,
+      changes: { csvImportId, stagedCount: stagedRows.length, errorCount: errors.length, payloadSha256 },
+    });
+
+    res.status(202).json({
+      staged: stagedRows.length,
+      created: 0,
+      importRequestId: importRequest.id,
       csvImportId,
-      errors: errors,
-      message: `Imported ${created.length} products${errors.length > 0 ? ` with ${errors.length} errors` : ''}`,
+      payloadSha256,
+      errors,
+      message: `Staged ${stagedRows.length} product(s) pending superadmin approval${errors.length > 0 ? ` with ${errors.length} errors` : ''}`,
     });
   } catch (error) {
-    next(error);
-  }
-});
-
-// DEBUG: Create opening stock for a product (test endpoint)
-router.post('/:id/create-opening-stock', async (req: AuthRequest, res: Response, next: NextFunction) => {
-  try {
-    const { quantity } = req.body;
-    const productId = req.params.id;
-
-    const product = await prisma.product.findUnique({ where: { id: productId } });
-    if (!product) {
-      return res.status(404).json({ error: 'Product not found' });
-    }
-
-    const { generateStockId, generateMovementNo } = await import('../utils/idGenerator.js');
-
-    const stockIds: string[] = [];
-    for (let i = 0; i < quantity; i++) {
-      stockIds.push(await generateStockId());
-    }
-    const movementNo = await generateMovementNo();
-
-    const stockDetails = [];
-    for (const stockId of stockIds) {
-      const detail = await prisma.stockDetail.create({
-        data: {
-          stockId,
-          productId,
-          currentStatus: 'active',
-          currentLocationId: product.locationId || null,
-        },
-      });
-      stockDetails.push(detail);
-    }
-
-    const movement = await prisma.stockMovement.create({
-      data: {
-        movementNo,
-        movementType: 'adjustment',
-        status: 'committed',
-        remarks: 'Opening stock',
-        departmentId: product.departmentId || null,
-        userId: req.userId!,
-        items: {
-          create: stockDetails.map((detail) => ({
-            stockDetailId: detail.id,
-            productId,
-            quantity: 1,
-            fromLocationId: null,
-            toLocationId: product.locationId || null,
-            reason: 'Opening stock',
-          })),
-        },
-      },
-      include: { items: true },
-    });
-
-    res.json({ success: true, movement });
-  } catch (error: unknown) {
     next(error);
   }
 });
