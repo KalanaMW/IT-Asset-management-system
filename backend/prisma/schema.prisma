@@ -84,6 +84,7 @@ enum RequestStatus {
   pending
   approved
   rejected
+  expired
 }
 
 model Department {
@@ -226,8 +227,9 @@ model StockMovement {
   toDepartment    Department? @relation("MovementToDepartment", fields: [toDepartmentId], references: [id], onDelete: SetNull)
   userId          String
   user            User       @relation(fields: [userId], references: [id], onDelete: Cascade)
-  items           StockMovementItem[] // Line items in this movement
-  createdAt       DateTime   @default(now())
+  items                 StockMovementItem[] // Line items in this movement
+  reversedByMovementId  String?    @unique  // Atomic single-reversal lock (Policy 5.3)
+  createdAt             DateTime   @default(now())
   updatedAt       DateTime   @updatedAt
 
   @@index([createdAt])
@@ -493,9 +495,11 @@ model ImportRequest {
   requestNo    String?     @unique  // e.g., REQ-2026-000001 (auto-generated)
   type         String      // 'csv_import' | 'product_add'
   status       RequestStatus @default(pending)
-  productIds   String[]
-  csvImportId  String?
-  label        String?
+  productIds    String[]
+  csvImportId   String?
+  stagedPayload String?     // JSON staged import rows awaiting superadmin approval (Policy 5.5)
+  payloadSha256 String?     // SHA-256 hex digest of stagedPayload verified on approval (Policy 5.5)
+  label         String?
   submittedBy  String
   submitter    User        @relation("importSubmittedBy", fields: [submittedBy], references: [id])
   departmentId String?

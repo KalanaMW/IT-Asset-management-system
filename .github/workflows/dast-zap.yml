@@ -1,0 +1,137 @@
+name: OWASP ZAP DAST Security Scan
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  zap-dast:
+    name: OWASP ZAP Dynamic Application Security Test (Frontend & API)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: ims_dast
+          POSTGRES_USER: ims_user
+          POSTGRES_PASSWORD: ims_dast_password_12345
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U ims_user -d ims_dast"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=5
+
+    env:
+      DATABASE_URL: postgresql://ims_user:ims_dast_password_12345@127.0.0.1:5432/ims_dast
+      JWT_SECRET: dast-scan-jwt-secret-key-at-least-32-characters-long
+      POSTGRES_PASSWORD: ims_dast_password_12345
+      ALLOWED_ORIGINS: http://127.0.0.1:4173,http://localhost:4173
+      PORT: 3001
+      NODE_ENV: development
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install & build backend
+        working-directory: backend
+        run: |
+          npm ci
+          npx prisma generate
+          npx prisma db push --accept-data-loss
+          npm run build
+
+      - name: Install & build frontend
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+
+      - name: Start IMS Backend & Frontend servers
+        run: |
+          nohup node backend/dist/index.js > /tmp/ims-backend.log 2>&1 &
+          nohup npm --prefix frontend run preview -- --host 127.0.0.1 --port 4173 > /tmp/ims-frontend.log 2>&1 &
+
+          echo "Waiting for backend (http://127.0.0.1:3001/api/health)..."
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:3001/api/health > /dev/null; then
+              echo "Backend is healthy!"
+              break
+            fi
+            sleep 2
+          done
+          curl -sf http://127.0.0.1:3001/api/health || (cat /tmp/ims-backend.log && exit 1)
+
+          echo "Waiting for frontend (http://127.0.0.1:4173)..."
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:4173 > /dev/null; then
+              echo "Frontend is reachable!"
+              break
+            fi
+            sleep 2
+          done
+          curl -sf http://127.0.0.1:4173 > /dev/null || (cat /tmp/ims-frontend.log && exit 1)
+
+          # Warm up key API routes so ZAP sees realistic responses
+          curl -s -X POST http://127.0.0.1:3001/api/auth/ensure-superadmin > /dev/null || true
+
+      - name: Prepare ZAP report output directory
+        run: |
+          mkdir -p zap-reports
+          chmod 777 zap-reports
+
+      - name: Run OWASP ZAP Baseline Scan — IMS Frontend (http://127.0.0.1:4173)
+        run: |
+          docker run --rm --network host \
+            -v "${{ github.workspace }}/zap-reports:/zap/wrk:rw" \
+            ghcr.io/zaproxy/zaproxy:stable \
+            zap-baseline.py \
+            -t http://127.0.0.1:4173 \
+            -r zap-frontend-report.html \
+            -w zap-frontend-report.md \
+            -J zap-frontend-report.json \
+            -I
+
+      - name: Run OWASP ZAP Baseline Scan — IMS Backend API (http://127.0.0.1:3001/api/health)
+        run: |
+          docker run --rm --network host \
+            -v "${{ github.workspace }}/zap-reports:/zap/wrk:rw" \
+            ghcr.io/zaproxy/zaproxy:stable \
+            zap-baseline.py \
+            -t http://127.0.0.1:3001/api/health \
+            -r zap-backend-report.html \
+            -w zap-backend-report.md \
+            -J zap-backend-report.json \
+            -I
+
+      - name: Publish ZAP Findings Summary to GitHub Actions Step Summary
+        if: always()
+        run: |
+          echo "# OWASP ZAP DAST Scan Summary (IMS — IS4660 Group 07)" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "## 1. Frontend Scan (http://127.0.0.1:4173)" >> "$GITHUB_STEP_SUMMARY"
+          if [ -f zap-reports/zap-frontend-report.md ]; then
+            cat zap-reports/zap-frontend-report.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "## 2. Backend API Scan (http://127.0.0.1:3001)" >> "$GITHUB_STEP_SUMMARY"
+          if [ -f zap-reports/zap-backend-report.md ]; then
+            cat zap-reports/zap-backend-report.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload OWASP ZAP HTML, Markdown & JSON Reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: owasp-zap-dast-reports
+          path: zap-reports/
+          retention-days: 30

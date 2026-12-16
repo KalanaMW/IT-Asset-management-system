@@ -207,6 +207,7 @@ describe('R3 Repudiation Controls (Member 03 — Policy 6.1–6.7)', () => {
   // Policy 6.1: CSV stock movement import logs actual movementType instead of hardcoded STOCK_IN
   test('Policy 6.1: POST /api/stock-movements/import/csv logs actual movementType (STOCK_OUT)', async () => {
     mp.user.findUnique.mockResolvedValue(adminUser);
+    mp.product.findUnique.mockResolvedValue({ id: 'prod-1', departmentId: DEPT });
     mp.stockMovement.create.mockResolvedValue({
       id: 'mov-1',
       movementNo: 'MOV-2026-0001',
@@ -218,7 +219,7 @@ describe('R3 Repudiation Controls (Member 03 — Policy 6.1–6.7)', () => {
       .post('/api/stock-movements/import/csv')
       .set('Authorization', `Bearer ${sign(adminUser.id, 'admin')}`)
       .set('x-department-id', DEPT)
-      .send({ csv: 'movementType,status,remarks\nstock_out,pending,Test dispatch' });
+      .send({ csv: 'movementType,productId,quantity,status,remarks\nstock_out,prod-1,2,pending,Test dispatch' });
 
     expect(res.status).toBe(200);
     expect(mp.auditLog.create).toHaveBeenCalledWith(

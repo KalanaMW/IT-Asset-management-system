@@ -1,28 +1,16 @@
-## Summary
+## Security Implementation Summary
+- **Member & Index No.:** <!-- e.g., Madhumalka W.K. (225067V) -->
+- **STRIDE Risk & Policy Clauses:** <!-- e.g., R2 (T-01) Tampering — Policy 5.1–5.7 -->
 
-Brief description of what this PR does and why.
-
-## Type of change
-
-- [ ] Bug fix
-- [ ] New feature
-- [ ] Improvement / refactor
-- [ ] Documentation
-- [ ] Other
-
-## Changes
-
-- 
+## Changes Made
 - 
 
-## How to test
+## Automated Verification
+- [ ] `npx prisma generate` & `npx tsc --noEmit` (0 errors)
+- [ ] `npm test` (all backend Jest & security suites passing)
+- [ ] SonarQube Static Analysis check reviewed
 
-Steps to verify the change works correctly.
-
-## Checklist
-
-- [ ] Code follows the existing style and conventions
-- [ ] No secrets or credentials committed
-- [ ] `.env.example` updated if new env vars were added
-- [ ] Prisma migration included if schema changed
-- [ ] Tested locally on both frontend and backend
+## Peer Code Review Checklist (Completed by Reviewer)
+- [ ] Verified changes align with Deliverable 01 (Risk Assessment) & Deliverable 02 (Security Policy)
+- [ ] Checked for missing authorization, input validation, secret exposure, or regression bugs
+- [ ] Left review comments / approval on GitHub before merging
