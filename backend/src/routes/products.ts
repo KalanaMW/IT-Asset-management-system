@@ -10,6 +10,7 @@ import {
   createProductSchema,
   updateProductSchema,
   bulkProductsSchema,
+  csvImportSchema,
   VALID_PRODUCT_STATUSES,
   MAX_STOCK_QTY,
   MAX_UNIT_PRICE,
@@ -51,32 +52,7 @@ const router = Router();
 
 interface HttpError extends Error { status: number; }
 
-interface ProductWriteBody {
-  sku?: string;
-  name?: string;
-  description?: string | null;
-  categoryId?: string;
-  locationId?: string | null;
-  unit?: string;
-  currentStock?: number | string;
-  lowStockThreshold?: number | string;
-  supplier?: string | null;
-  unitPrice?: number | string | null;
-  status?: string;
-  expiryDate?: string | null;
-  leadTimeDays?: number | string | null;
-  notes?: string | null;
-}
-
-function validateProductWrite(body: ProductWriteBody, isCreate: boolean): string | null {
-  if (isCreate && (typeof body.name !== 'string' || !body.name.trim())) return 'name is required';
-  if (body.name !== undefined && (typeof body.name !== 'string' || body.name.length > 200)) return 'name must be a string under 200 characters';
-  if (typeof body.categoryId !== 'string' || !body.categoryId.trim()) return 'categoryId is required';
-  if (body.currentStock !== undefined && (Number.isNaN(Number(body.currentStock)) || Number(body.currentStock) < 0)) return 'currentStock must be a non-negative number';
-  if (body.lowStockThreshold !== undefined && (Number.isNaN(Number(body.lowStockThreshold)) || Number(body.lowStockThreshold) < 0)) return 'lowStockThreshold must be a non-negative number';
-  if (body.unitPrice !== undefined && body.unitPrice !== null && body.unitPrice !== '' && Number.isNaN(Number(body.unitPrice))) return 'unitPrice must be a number';
-  return null;
-}
+// Legacy validateProductWrite removed — superseded by strict Zod schemas in schemas/inventorySchemas.ts (Policy 5.1)
 
 async function attachLiveProductLocations(products: any[]) {
   const productIds = products.map(product => product.id).filter(Boolean);
@@ -161,42 +137,7 @@ async function createOpeningStockForProduct(product: any, quantity: number, loca
   });
 }
 
-async function createDepartmentTransferMovement(
-  product: any,
-  fromDepartmentId: string | null,
-  toDepartmentId: string,
-  userId: string,
-) {
-  const movementNo = await generateMovementNo();
-  const stockDetails = await prisma.stockDetail.findMany({ where: { productId: product.id } });
-  if (stockDetails.length === 0) return;
-
-  await prisma.stockMovement.create({
-    data: {
-      movementNo,
-      movementType: 'moved_to_department',
-      status: 'committed',
-      remarks: `CSV re-import: department corrected`,
-      departmentId: fromDepartmentId || null,
-      toDepartmentId,
-      userId,
-      items: {
-        create: stockDetails.map((detail) => ({
-          stockDetailId: detail.id,
-          productId: product.id,
-          quantity: 1,
-          reason: 'Department correction via CSV re-import',
-        })),
-      },
-    },
-  });
-
-  // Clear old-department locations from all items so they don't remain linked to stale locations
-  await prisma.stockDetail.updateMany({
-    where: { productId: product.id },
-    data: { currentLocationId: null },
-  });
-}
+// Legacy CSV cross-department transfer helper removed — CSV imports are strictly staged without overwriting existing records (Policy 5.4)
 
 async function resolveImportLocationId(row: any, req: AuthRequest) {
   const rawLocation = row.locationId || row.LocationID || row.locationID || row.location || row.Location;
@@ -346,63 +287,7 @@ async function verifyLocationAccess(locationId: string | undefined | null, req: 
   }
 }
 
-async function findExistingProduct(row: any) {
-  if (row.id) return prisma.product.findUnique({ where: { id: row.id } });
-  return null;
-}
-
-async function resolveImportSku(row: any, existing: any): Promise<string> {
-  const requestedSku = row.sku?.trim();
-  if (!existing && requestedSku) {
-    const duplicateSku = await prisma.product.findUnique({ where: { sku: requestedSku }, select: { id: true } });
-    if (duplicateSku) return generateSku();
-  }
-  if (requestedSku) return requestedSku;
-  if (existing) return existing.sku;
-  return generateSku();
-}
-
-async function handleImportStockMovement(product: any, existing: any, data: any, req: AuthRequest): Promise<boolean> {
-  if (!existing) {
-    await createOpeningStockForProduct(product, data.currentStock, data.locationId, req);
-    return false;
-  }
-
-  const isTransfer = !!req.departmentId && existing.departmentId !== req.departmentId;
-  if (isTransfer) {
-    await createDepartmentTransferMovement(product, existing.departmentId, req.departmentId!, req.userId!);
-  }
-  return isTransfer;
-}
-
-async function processImportRow(row: any, req: AuthRequest, csvImportId: string, assignedId?: string): Promise<any> {
-  const locationId = await resolveImportLocationId(row, req);
-  const categoryId = await resolveImportCategoryId(row, req);
-  const existing = await findExistingProduct(row);
-  const sku = await resolveImportSku(row, existing);
-  const data = {
-    sku, name: row.name, description: row.description || null, categoryId, locationId,
-    departmentId: req.departmentId, unit: row.unit || 'pcs',
-    currentStock: Number.parseInt(row.currentStock) || 0,
-    lowStockThreshold: Number.parseInt(row.lowStockThreshold) || 10,
-    supplier: row.supplier || null, unitPrice: row.unitPrice ? Number.parseFloat(row.unitPrice) : null,
-    status: row.status || 'active', expiryDate: row.expiryDate ? new Date(row.expiryDate) : null,
-    leadTimeDays: row.leadTimeDays ? Number.parseInt(row.leadTimeDays) : null,
-    notes: row.notes || null, source: 'csv_import', csvImportId, pendingApproval: true,
-  } as any;
-  const product = existing
-    ? await prisma.product.update({ where: { id: existing.id }, data })
-    : await prisma.product.create({ data: { ...(assignedId ? { id: assignedId } : {}), ...data } });
-  const isTransfer = await handleImportStockMovement(product, existing, data, req);
-  const existingAction = isTransfer ? 'MOVED_TO_DEPARTMENT' : 'UPDATE';
-  const auditAction = existing ? existingAction : 'CREATE';
-  const auditExtra = isTransfer ? { fromDepartmentId: existing!.departmentId, toDepartmentId: req.departmentId } : {};
-  await logAudit({
-    userId: req.userId, action: auditAction, entityType: 'product', entityId: product.id,
-    changes: { name: row.name, sku: row.sku, currentStock: data.currentStock, source: 'csv_import', ...auditExtra },
-  });
-  return product;
-}
+// Legacy findExistingProduct/processImportRow (row.id direct overwrite) removed per Policy 5.4
 
 // Get all products
 router.get('/', async (req: AuthRequest, res: Response, next: NextFunction) => {
@@ -706,9 +591,7 @@ router.put('/:id', requireAdminForDirectWrite, validateBody(updateProductSchema)
       return res.status(403).json({ error: 'Access denied' });
     }
 
-    const validationError = validateProductWrite(req.body as ProductWriteBody, false);
     const { sku, name, description, categoryId, locationId, unit, lowStockThreshold, supplier, unitPrice, status, expiryDate, leadTimeDays, notes } = req.body;
-    if (validationError) return res.status(400).json({ error: validationError });
 
     await verifyCategoryAccess(categoryId, req);
     await verifyLocationAccess(locationId, req);
@@ -824,10 +707,16 @@ router.get('/export/csv', async (req: AuthRequest, res: Response, next: NextFunc
 
 // Import products from CSV — staged with SHA-256 digest; bans client row.id cross-department overwrite (Policy 5.5)
 // (Debug route POST /:id/create-opening-stock removed per Policy 5.2)
-router.post('/import/csv', requireAdminForDirectWrite, async (req: AuthRequest, res: Response, next: NextFunction) => {
+router.post('/import/csv', requireAdminForDirectWrite, validateBody(csvImportSchema), async (req: AuthRequest, res: Response, next: NextFunction) => {
   try {
-    if (typeof req.body.csv !== 'string' || !req.body.csv.trim()) {
-      return res.status(400).json({ error: 'CSV data required' });
+    // Policy 5.7: Verify upload-side SHA-256 manifest from csv_corrector.py when supplied
+    if (req.body.manifestSha256) {
+      const uploadedDigest = crypto.createHash('sha256').update(req.body.csv, 'utf8').digest('hex');
+      if (uploadedDigest !== req.body.manifestSha256.toLowerCase()) {
+        return res.status(400).json({
+          error: 'CSV upload integrity check failed: SHA-256 manifest mismatch',
+        });
+      }
     }
 
     const rows = csvToJson<Record<string, string>>(req.body.csv);

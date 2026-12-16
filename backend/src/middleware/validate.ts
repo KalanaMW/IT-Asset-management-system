@@ -1,36 +1,30 @@
 import { Request, Response, NextFunction } from 'express';
+import { ZodTypeAny } from 'zod';
 
 /**
- * Policy 5.1: Strict server-side schema validation middleware.
+ * Policy 5.1: Strict server-side Zod schema validation middleware.
  * Rejects malformed types, out-of-range numbers, invalid enums, and unknown
- * (mass-assignment) properties with HTTP 400 before route handlers execute.
+ * (mass-assignment) properties (.strict()) with HTTP 400 before handlers run.
  */
-export interface ValidationResult<T = unknown> {
-  ok: boolean;
-  data?: T;
-  error?: string;
-}
-
-export type SchemaValidator<T = unknown> = (input: unknown) => ValidationResult<T>;
-
-export function validateBody<T>(validator: SchemaValidator<T>) {
+export function validateBody(schema: ZodTypeAny) {
   return (req: Request, res: Response, next: NextFunction) => {
-    const result = validator(req.body);
-    if (!result.ok) {
-      return res.status(400).json({ error: result.error || 'Invalid request payload' });
+    const parsed = schema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      const firstIssue = parsed.error.issues[0];
+      const pathPrefix = firstIssue?.path?.length ? `${firstIssue.path.join('.')}: ` : '';
+      const message = firstIssue
+        ? `${pathPrefix}${firstIssue.message}`
+        : 'Invalid request payload';
+      return res.status(400).json({
+        error: message,
+        issues: parsed.error.issues.map(issue => ({
+          path: issue.path.join('.'),
+          code: issue.code,
+          message: issue.message,
+        })),
+      });
     }
-    if (result.data !== undefined) {
-      req.body = result.data;
-    }
+    req.body = parsed.data;
     return next();
   };
-}
-
-export function rejectUnknownKeys(obj: Record<string, unknown>, allowedKeys: ReadonlySet<string>, context = 'payload'): string | null {
-  for (const key of Object.keys(obj)) {
-    if (!allowedKeys.has(key)) {
-      return `Unknown or disallowed field "${key}" in ${context}`;
-    }
-  }
-  return null;
 }
