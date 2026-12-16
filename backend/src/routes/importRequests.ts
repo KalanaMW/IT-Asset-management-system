@@ -5,6 +5,8 @@ import { AuthRequest } from '../middleware/auth';
 import { logAudit } from '../utils/audit';
 import { listRequests } from '../utils/routeHelpers';
 import { generateSku, generateStockId, generateMovementNo } from '../utils/idGenerator';
+import { validateBody } from '../middleware/validate';
+import { approveImportRequestSchema, rejectImportRequestSchema } from '../schemas/inventorySchemas';
 
 const router = Router();
 
@@ -113,8 +115,8 @@ router.get('/:id', async (req: AuthRequest, res: Response, next: NextFunction) =
   }
 });
 
-// PATCH /:id/approve — superadmin only, atomic transactional verification & materialization (Policy 5.5)
-router.patch('/:id/approve', async (req: AuthRequest, res: Response, next: NextFunction) => {
+// PATCH /:id/approve — superadmin only, strict Zod validation + atomic SHA-256 verification (Policy 5.1, 5.4, 5.5)
+router.patch('/:id/approve', validateBody(approveImportRequestSchema), async (req: AuthRequest, res: Response, next: NextFunction) => {
   try {
     if (req.userRole !== 'superadmin') {
       return res.status(403).json({ error: 'Only superadmin can approve requests' });
@@ -261,8 +263,8 @@ router.patch('/:id/approve', async (req: AuthRequest, res: Response, next: NextF
   }
 });
 
-// PATCH /:id/reject — superadmin only; discards staging data without hard-deleting live history (Policy 5.5)
-router.patch('/:id/reject', async (req: AuthRequest, res: Response, next: NextFunction) => {
+// PATCH /:id/reject — superadmin only, strict Zod validation; discards staging without hard-deleting live history (Policy 5.1 & 5.4)
+router.patch('/:id/reject', validateBody(rejectImportRequestSchema), async (req: AuthRequest, res: Response, next: NextFunction) => {
   try {
     if (req.userRole !== 'superadmin') {
       return res.status(403).json({ error: 'Only superadmin can reject requests' });

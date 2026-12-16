@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import { Router, Response, NextFunction } from 'express';
 import type { MovementType, MovementStatus, ItemStatus } from '@prisma/client';
 import prisma from '../utils/prisma';
@@ -10,6 +11,8 @@ import {
   createStockMovementSchema,
   updateStockMovementSchema,
   reverseStockMovementSchema,
+  cancelStockMovementSchema,
+  csvImportSchema,
   MAX_MOVEMENT_QTY,
 } from '../schemas/inventorySchemas';
 
@@ -156,7 +159,15 @@ async function checkStockAvailability(tx: any, movementType: string, items: any[
     }
   }
   for (const [productId, qty] of Object.entries(requested)) {
-    const product = await tx.product.findUnique({ where: { id: productId }, select: { name: true, currentStock: true } });
+    // Policy 5.2: Acquire PostgreSQL row-level FOR UPDATE lock inside prisma.$transaction
+    let lockedRow: { name: string; currentStock: number } | undefined;
+    if (typeof tx.$queryRaw === 'function') {
+      const rows = await tx.$queryRaw<Array<{ id: string; name: string; currentStock: number }>>`
+        SELECT id, name, "currentStock" FROM "Product" WHERE id = ${productId} FOR UPDATE
+      `;
+      if (Array.isArray(rows) && rows.length > 0) lockedRow = rows[0];
+    }
+    const product = lockedRow ?? await tx.product.findUnique({ where: { id: productId }, select: { name: true, currentStock: true } });
     if (product && qty > product.currentStock) {
       throw Object.assign(new Error(`Cannot stock out ${qty} item(s) of "${product.name}". Only ${product.currentStock} item(s) available.`), { status: 400 });
     }
@@ -957,7 +968,7 @@ router.post('/:id/reverse', requireAdminForDirectWrite, validateBody(reverseStoc
 });
 
 // Delete stock movement (Policy 5.4: admin only)
-router.delete('/:id', requireAdminForDirectWrite, async (req: AuthRequest, res: Response, next: NextFunction) => {
+router.delete('/:id', requireAdminForDirectWrite, validateBody(cancelStockMovementSchema), async (req: AuthRequest, res: Response, next: NextFunction) => {
   try {
     const movement = await prisma.stockMovement.findUnique({
       where: { id: req.params.id },
@@ -1063,10 +1074,16 @@ router.get('/export/csv', async (req: AuthRequest, res: Response, next: NextFunc
 });
 
 // Import stock movements from CSV — strict row validation, forced pending status, department ownership (Policy 5.1 & 5.5)
-router.post('/import/csv', requireAdminForDirectWrite, async (req: AuthRequest, res: Response, next: NextFunction) => {
+router.post('/import/csv', requireAdminForDirectWrite, validateBody(csvImportSchema), async (req: AuthRequest, res: Response, next: NextFunction) => {
   try {
-    if (typeof req.body.csv !== 'string' || !req.body.csv.trim()) {
-      return res.status(400).json({ error: 'CSV data required' });
+    // Policy 5.7: Verify upload-side SHA-256 manifest from csv_corrector.py when supplied
+    if (req.body.manifestSha256) {
+      const uploadedDigest = crypto.createHash('sha256').update(req.body.csv, 'utf8').digest('hex');
+      if (uploadedDigest !== req.body.manifestSha256.toLowerCase()) {
+        return res.status(400).json({
+          error: 'CSV upload integrity check failed: SHA-256 manifest mismatch',
+        });
+      }
     }
 
     const rows = csvToJson<Record<string, string>>(req.body.csv);
