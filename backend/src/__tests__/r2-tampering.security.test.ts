@@ -62,7 +62,10 @@ jest.mock('../utils/prisma', () => {
       update: jest.fn(),
       updateMany: jest.fn().mockResolvedValue({ count: 1 }),
     },
-    auditLog: { create: jest.fn().mockResolvedValue({}) },
+    auditLog: {
+      findFirst: jest.fn().mockResolvedValue(null),
+      create: jest.fn().mockResolvedValue({}),
+    },
     $queryRaw: jest.fn(),
   };
   mock.$transaction = jest.fn(async (cb: any) => (typeof cb === 'function' ? cb(mock) : cb));
@@ -82,6 +85,7 @@ const staffUser = {
 describe('R2 Tampering Controls (Member 02 — Deliverable 02 Table 4: Policy 5.1–5.7)', () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    mp.auditLog.findFirst.mockResolvedValue(null);
     mp.auditLog.create.mockResolvedValue({});
     mp.stockMovement.updateMany.mockResolvedValue({ count: 1 });
     mp.importRequest.updateMany.mockResolvedValue({ count: 1 });

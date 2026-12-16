@@ -2,7 +2,7 @@ import crypto from 'crypto';
 import { Router, Response, NextFunction } from 'express';
 import prisma from '../utils/prisma';
 import { AuthRequest } from '../middleware/auth';
-import { logAudit } from '../utils/audit';
+import { logAudit, getRequestMeta } from '../utils/audit';
 import { listRequests } from '../utils/routeHelpers';
 import { generateSku, generateStockId, generateMovementNo } from '../utils/idGenerator';
 import { validateBody } from '../middleware/validate';
@@ -30,15 +30,14 @@ interface StagedProductRow {
 }
 
 /**
- * Policy 5.5: Fail-closed expiration of overdue import requests.
- * Replaces previous fail-open autoApproveExpired() so unreviewed imports never
- * enter live inventory without explicit superadmin approval.
+ * Policy 5.5 & Policy 6.1/6.4: Fail-closed expiration of overdue import requests
+ * with fail-closed transactional audit logging.
  */
 export async function expireOverdueRequests(): Promise<number> {
   const now = new Date();
   const overdue = await prisma.importRequest.findMany({
     where: { status: 'pending', expiresAt: { lte: now } },
-    select: { id: true, productIds: true },
+    select: { id: true, productIds: true, departmentId: true },
   });
   if (overdue.length === 0) return 0;
 
@@ -59,6 +58,24 @@ export async function expireOverdueRequests(): Promise<number> {
         where: { id: { in: pendingProductIds }, pendingApproval: true },
         data: { archivedAt: now },
       });
+    }
+
+    for (const item of overdue) {
+      await logAudit({
+        userId: null,
+        actorRole: 'system',
+        departmentId: item.departmentId ?? null,
+        action: 'IMPORT_EXPIRE',
+        entityType: 'import_request',
+        entityId: item.id,
+        oldValues: { status: 'pending' },
+        newValues: {
+          status: 'expired',
+          productCount: item.productIds.length,
+          notes: 'Expired without superadmin approval after 30 days (fail-closed)',
+        },
+        strict: true,
+      }, tx);
     }
   });
 
@@ -115,7 +132,7 @@ router.get('/:id', async (req: AuthRequest, res: Response, next: NextFunction) =
   }
 });
 
-// PATCH /:id/approve — superadmin only, strict Zod validation + atomic SHA-256 verification (Policy 5.1, 5.4, 5.5)
+// PATCH /:id/approve — superadmin only, strict Zod validation, atomic SHA-256 verification & strict transactional audit (Policy 5.1, 5.4, 5.5, 6.1, 6.4)
 router.patch('/:id/approve', validateBody(approveImportRequestSchema), async (req: AuthRequest, res: Response, next: NextFunction) => {
   try {
     if (req.userRole !== 'superadmin') {
@@ -243,19 +260,27 @@ router.patch('/:id/approve', validateBody(approveImportRequestSchema), async (re
         });
       }
 
-      return tx.importRequest.update({
+      const finalized = await tx.importRequest.update({
         where: { id: request.id },
         data: { productIds: materializedProductIds, stagedPayload: null },
       });
+
+      await logAudit({
+        userId: req.userId,
+        action: 'APPROVE',
+        entityType: 'import_request',
+        entityId: req.params.id,
+        oldValues: { status: request.status },
+        newValues: { status: 'approved', productCount: materializedProductIds.length },
+        changes: { productCount: materializedProductIds.length },
+        ...getRequestMeta(req),
+        departmentId: request.departmentId ?? req.departmentId ?? null,
+        strict: true,
+      }, tx);
+
+      return finalized;
     });
 
-    await logAudit({
-      userId: req.userId,
-      action: 'APPROVE',
-      entityType: 'import_request',
-      entityId: req.params.id,
-      changes: { productCount: updated.productIds.length },
-    });
     res.json(updated);
   } catch (error: any) {
     if (error?.status) return res.status(error.status).json({ error: error.message });
@@ -263,7 +288,7 @@ router.patch('/:id/approve', validateBody(approveImportRequestSchema), async (re
   }
 });
 
-// PATCH /:id/reject — superadmin only, strict Zod validation; discards staging without hard-deleting live history (Policy 5.1 & 5.4)
+// PATCH /:id/reject — superadmin only, strict Zod validation, non-destructive staging discard & strict transactional audit (Policy 5.1, 5.4, 5.5, 6.1, 6.4)
 router.patch('/:id/reject', validateBody(rejectImportRequestSchema), async (req: AuthRequest, res: Response, next: NextFunction) => {
   try {
     if (req.userRole !== 'superadmin') {
@@ -302,15 +327,21 @@ router.patch('/:id/reject', validateBody(rejectImportRequestSchema), async (req:
         });
         archivedCount = archived.count;
       }
+
+      await logAudit({
+        userId: req.userId,
+        action: 'REJECT',
+        entityType: 'import_request',
+        entityId: req.params.id,
+        oldValues: { status: request.status },
+        newValues: { status: 'rejected', archivedPendingProductCount: archivedCount, reason: reason || null },
+        changes: { archivedPendingProductCount: archivedCount, reason: reason || null },
+        ...getRequestMeta(req),
+        departmentId: request.departmentId ?? req.departmentId ?? null,
+        strict: true,
+      }, tx);
     });
 
-    await logAudit({
-      userId: req.userId,
-      action: 'REJECT',
-      entityType: 'import_request',
-      entityId: req.params.id,
-      changes: { archivedPendingProductCount: archivedCount, reason: reason || null },
-    });
     res.json({ message: `Rejected import request (discarded staging payload; archived ${archivedCount} unapproved product(s))` });
   } catch (error: any) {
     if (error?.status) return res.status(error.status).json({ error: error.message });

@@ -3,7 +3,7 @@ import { Router, Response, NextFunction } from 'express';
 import type { MovementType, MovementStatus, ItemStatus } from '@prisma/client';
 import prisma from '../utils/prisma';
 import { AuthRequest, canAccessDepartment } from '../middleware/auth';
-import { logAudit } from '../utils/audit';
+import { logAudit, getRequestMeta } from '../utils/audit';
 import { csvToJson, jsonToCsv } from '../utils/csv';
 import { generateStockId, generateMovementNo, generateSku } from '../utils/idGenerator';
 import { validateBody } from '../middleware/validate';
@@ -1143,7 +1143,10 @@ router.post('/import/csv', requireAdminForDirectWrite, validateBody(csvImportSch
           action: movement.movementType.toUpperCase(),
           entityType: 'stock_movement',
           entityId: movement.id,
+          newValues: { movementNo: movement.movementNo, movementType: movement.movementType, status: movement.status, productId, quantity: qty },
           changes: { movementType: movement.movementType, productId, quantity: qty },
+          ...getRequestMeta(req),
+          strict: true,
         });
       } catch (err: unknown) {
         errors.push({ row: i + 1, error: err instanceof Error ? err.message : String(err) });
