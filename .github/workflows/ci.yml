@@ -1,10 +1,14 @@
-name: CI
+name: CI & SonarQube Code Analysis
 
 on:
   push:
     branches: [main, staging]
   pull_request:
     branches: [main]
+
+permissions:
+  contents: read
+  pull-requests: read
 
 jobs:
   frontend:
@@ -24,13 +28,13 @@ jobs:
       - run: npm run build
 
   backend:
-    name: Backend build and test
+    name: Backend build, tests & coverage
     runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: backend
     env:
-      JWT_SECRET: test-secret-do-not-use-in-production
+      JWT_SECRET: test-secret-do-not-use-in-production-32chars
       DATABASE_URL: postgresql://localhost/dummy
     steps:
       - uses: actions/checkout@v4
@@ -42,5 +46,50 @@ jobs:
       - run: npm ci
       - run: npx prisma generate
       - run: npx prisma validate
-      - run: npm test -- --forceExit
+      - run: npm test -- --coverage --forceExit
       - run: npm run build
+      - name: Run Python CSV Corrector security unit tests
+        working-directory: .
+        run: python3 -m unittest discover -s scripts/csv-corrector -v
+      - name: Upload Jest coverage report for SonarQube
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-coverage
+          path: backend/coverage/lcov.info
+          if-no-files-found: warn
+
+  sonarqube:
+    name: SonarQube Static Analysis
+    needs: [frontend, backend]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Download backend coverage report
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: backend-coverage
+          path: backend/coverage
+      - name: Check SonarQube token configuration
+        id: sonar_check
+        env:
+          SONAR_TOKEN_SET: ${{ secrets.SONAR_TOKEN != '' }}
+        run: |
+          if [ "$SONAR_TOKEN_SET" = "true" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::SONAR_TOKEN secret is not configured yet. Add SONAR_TOKEN under Settings -> Secrets -> Actions to run SonarQube Cloud analysis."
+          fi
+      - name: Run SonarQube Scan
+        if: steps.sonar_check.outputs.enabled == 'true'
+        uses: SonarSource/sonarqube-scan-action@v4
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ vars.SONAR_HOST_URL || 'https://sonarcloud.io' }}
+        with:
+          args: >
+            -Dsonar.organization=${{ vars.SONAR_ORGANIZATION || 'kalanamw' }}
+            -Dsonar.projectKey=${{ vars.SONAR_PROJECT_KEY || 'KalanaMW_IT-Asset-management-system' }}
