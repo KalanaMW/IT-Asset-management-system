@@ -3,7 +3,7 @@ import cors from 'cors';
 import helmet from 'helmet';
 import cookieParser from 'cookie-parser';
 import { authMiddleware, requireDepartmentScopedWriteAccess, requireSpecificDepartmentForWrite } from './middleware/auth';
-import { authLimiter, dangerLimiter } from './middleware/rateLimiter';
+import { authLimiter, dangerLimiter, apiLimiter, heavyComputeLimiter, pollLimiter } from './middleware/rateLimiter';
 import { requestLogger } from './middleware/requestLogger';
 import authRoutes from './routes/auth';
 import productsRoutes from './routes/products';
@@ -52,8 +52,24 @@ app.use(helmet({
 }));
 app.use(cors({ origin: allowedOrigins, credentials: true }));
 app.use(cookieParser());
-app.use(express.json({ limit: '50mb' }));
-app.use(express.urlencoded({ extended: true, limit: '50mb' }));
+
+// Policy 8.2: Route-specific 5MB parser ONLY for explicit bulk import / floor-plan save routes
+const largePayloadJson = express.json({ limit: '5mb' });
+app.use('/api/products/import/csv', largePayloadJson);
+app.use('/api/stock-movements/import/csv', largePayloadJson);
+app.use('/api/floor-plans/import/csv', largePayloadJson);
+app.use('/api/floor-plans', largePayloadJson);
+
+// Policy 8.2: Reduce global JSON/urlencoded body limit from 50mb to 2mb
+app.use(express.json({ limit: '2mb' }));
+app.use(express.urlencoded({ extended: true, limit: '2mb' }));
+
+// Policy 8.1: Apply global API rate limiter and endpoint-specific heavy/poll limiters
+app.use('/api/', apiLimiter);
+app.use('/api/floor-plans/auto-generate', heavyComputeLimiter);
+app.use('/api/products/import/csv', heavyComputeLimiter);
+app.use('/api/stock-movements/import/csv', heavyComputeLimiter);
+app.use('/api/floor-plans/import/csv', heavyComputeLimiter);
 
 app.use('/api/auth', authRoutes);
 app.use('/api/invites', authLimiter, invitesRoutes);
@@ -64,14 +80,14 @@ app.use('/api/locations', authMiddleware, requireDepartmentScopedWriteAccess, lo
 app.use('/api/stock-movements', authMiddleware, requireDepartmentScopedWriteAccess, stockMovementsRoutes);
 app.use('/api/stock-details', authMiddleware, requireDepartmentScopedWriteAccess, stockDetailsRoutes);
 app.use('/api/floor-plans', authMiddleware, requireSpecificDepartmentForWrite, floorPlansRoutes);
-app.use('/api/dashboard', authMiddleware, dashboardRoutes);
+app.use('/api/dashboard', authMiddleware, pollLimiter, dashboardRoutes);
 app.use('/api/audit-logs', authMiddleware, auditLogsRoutes);
 app.use('/api/users', authMiddleware, usersRoutes);
 app.use('/api/departments', authMiddleware, departmentsRoutes);
 app.use('/api/delete-requests', authMiddleware, deleteRequestsRoutes);
 app.use('/api/edit-requests', authMiddleware, editRequestsRoutes);
 app.use('/api/export-requests', authMiddleware, exportRequestsRoutes);
-app.use('/api/notifications', authMiddleware, notificationsRoutes);
+app.use('/api/notifications', authMiddleware, pollLimiter, notificationsRoutes);
 app.use('/api/admin-departments', authMiddleware, adminDepartmentsRoutes);
 app.use('/api/staff-departments', authMiddleware, staffDepartmentsRoutes);
 app.use('/api/password-requests', authMiddleware, passwordRequestsRoutes);
@@ -84,10 +100,20 @@ app.get('/api/health', (_req, res) => {
   res.json({ status: 'ok' });
 });
 
-app.use((err: Error & { status?: number }, _req: Request, res: Response, _next: NextFunction) => {
+app.use((err: Error & { status?: number; type?: string; code?: string }, _req: Request, res: Response, _next: NextFunction) => {
+  // Policy 8.2: Graceful 413 response on oversized payloads
+  if (err.type === 'entity.too.large' || err.status === 413) {
+    return res.status(413).json({ error: 'Request payload exceeds the maximum allowed size limit.' });
+  }
   const name = err.constructor.name;
-  if (name === 'PrismaClientInitializationError' || err.message?.includes("Can't reach database")) {
-    return res.status(503).json({ error: 'Database is not available. Please try again later.' });
+  // Policy 8.6: Graceful 503 on database unavailability, pool exhaustion (P2024), or statement timeout
+  if (
+    name === 'PrismaClientInitializationError' ||
+    err.code === 'P2024' ||
+    err.message?.includes("Can't reach database") ||
+    err.message?.toLowerCase().includes('statement timeout')
+  ) {
+    return res.status(503).json({ error: 'Service temporarily busy or database unavailable. Please retry shortly.' });
   }
   const status = (err as any).status || 500;
   const message = process.env.NODE_ENV === 'production' && status >= 500
