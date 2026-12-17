@@ -43,7 +43,10 @@ jest.mock('../utils/prisma', () => {
     deleteRequest: { count: jest.fn().mockResolvedValue(0) },
     editRequest: { count: jest.fn().mockResolvedValue(0) },
     passwordChangeRequest: { count: jest.fn().mockResolvedValue(0) },
-    auditLog: { create: jest.fn().mockResolvedValue({}) },
+    auditLog: {
+      findFirst: jest.fn().mockResolvedValue(null),
+      create: jest.fn().mockResolvedValue({}),
+    },
   };
   return {
     __esModule: true,
