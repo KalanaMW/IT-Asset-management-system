@@ -169,3 +169,25 @@ export const adminMiddleware = (req: AuthRequest, res: Response, next: NextFunct
     return res.status(403).json({ error: 'Access denied' });
   }
 };
+
+/**
+ * Policy 7.1: Validate ?departmentId= query parameters on all read endpoints
+ * against the caller's verified accessibleDepartmentIds so non-superadmin users
+ * cannot pivot into unauthorized departments via query-string injection.
+ */
+export const requireDepartmentScopeOnRead = (req: AuthRequest, res: Response, next: NextFunction) => {
+  if (req.userRole === 'superadmin') {
+    return next();
+  }
+
+  const rawQueryDept = req.query.departmentId;
+  const qDepartmentId = Array.isArray(rawQueryDept) ? String(rawQueryDept[0]) : (rawQueryDept as string | undefined);
+  if (qDepartmentId && qDepartmentId.trim() !== '') {
+    const allowed = req.accessibleDepartmentIds || (req.departmentId ? [req.departmentId] : []);
+    if (!allowed.includes(qDepartmentId)) {
+      return res.status(403).json({ error: 'Access denied for requested department' });
+    }
+  }
+
+  return next();
+};

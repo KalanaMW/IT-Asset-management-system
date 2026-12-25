@@ -5,6 +5,7 @@ import prisma from '../utils/prisma';
 import { AuthRequest, canAccessDepartment } from '../middleware/auth';
 import { logAudit, getRequestMeta } from '../utils/audit';
 import { csvToJson, jsonToCsv } from '../utils/csv';
+import { SAFE_USER_SELECT } from '../utils/projections';
 import { generateStockId, generateMovementNo, generateSku } from '../utils/idGenerator';
 import { validateBody } from '../middleware/validate';
 import {
@@ -233,7 +234,12 @@ router.get('/', async (req: AuthRequest, res: Response, next: NextFunction) => {
     } else if ((req.userRole === 'staff' || req.userRole === 'admin') && req.departmentId) {
       deptFilter = { OR: [{ departmentId: req.departmentId }, { toDepartmentId: req.departmentId }, { departmentId: null }] };
     }
-    if (qDepartmentId) deptFilter = { ...deptFilter, departmentId: qDepartmentId };
+    if (qDepartmentId) {
+      if (req.userRole !== 'superadmin' && !canAccessDepartment(req, qDepartmentId)) {
+        return res.status(403).json({ error: 'Access denied for requested department' });
+      }
+      deptFilter = { ...deptFilter, departmentId: qDepartmentId };
+    }
 
     let whereFilter: any = { ...deptFilter, items: { none: { product: { pendingApproval: true } } } };
     if (movementType) whereFilter.movementType = movementType;
@@ -277,7 +283,7 @@ router.get('/:id', async (req: AuthRequest, res: Response, next: NextFunction) =
   try {
     const movement = await prisma.stockMovement.findUnique({
       where: { id: req.params.id },
-      include: { items: { include: { product: true, stockDetail: true, fromLocation: true, toLocation: true } }, user: true, department: true, toDepartment: true },
+      include: { items: { include: { product: true, stockDetail: true, fromLocation: true, toLocation: true } }, user: { select: SAFE_USER_SELECT }, department: true, toDepartment: true },
     });
     if (!movement) return res.status(404).json({ error: 'Stock movement not found' });
 
@@ -726,7 +732,7 @@ router.post('/', requireAdminForDirectWrite, validateBody(createStockMovementSch
             create: processedItems,
           },
         },
-        include: { items: { include: { product: true, stockDetail: true } }, user: true, department: true, toDepartment: true },
+        include: { items: { include: { product: true, stockDetail: true } }, user: { select: SAFE_USER_SELECT }, department: true, toDepartment: true },
       });
 
       if (movementType === 'pre_deployment') {
@@ -879,7 +885,7 @@ router.put('/:id', requireAdminForDirectWrite, validateBody(updateStockMovementS
         ...(status !== undefined && { status: status as MovementStatus }),
         ...(remarks !== undefined && { remarks }),
       },
-      include: { items: { include: { product: true, stockDetail: true } }, user: true, department: true },
+      include: { items: { include: { product: true, stockDetail: true } }, user: { select: SAFE_USER_SELECT }, department: true },
     });
 
     await logAudit({
@@ -1048,10 +1054,17 @@ router.delete('/:id', requireAdminForDirectWrite, validateBody(cancelStockMoveme
   }
 });
 
-// Export stock movements as CSV
+// Export stock movements as CSV — Policy 7.3: superadmin only
 router.get('/export/csv', async (req: AuthRequest, res: Response, next: NextFunction) => {
   try {
+    if (req.userRole !== 'superadmin') {
+      return res.status(403).json({
+        error: 'Direct CSV export requires superadmin role. Submit an export request via /api/export-requests.',
+      });
+    }
+    const qDepartmentId = req.query.departmentId as string | undefined;
     const movements = await prisma.stockMovement.findMany({
+      where: qDepartmentId ? { departmentId: qDepartmentId } : {},
       select: {
         id: true,
         movementNo: true,
@@ -1067,6 +1080,8 @@ router.get('/export/csv', async (req: AuthRequest, res: Response, next: NextFunc
     const csv = jsonToCsv(movements);
     res.setHeader('Content-Type', 'text/csv');
     res.setHeader('Content-Disposition', 'attachment; filename="stock-movements.csv"');
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
     res.send(csv);
   } catch (error) {
     next(error);
