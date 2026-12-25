@@ -4,7 +4,7 @@ import prisma from '../utils/prisma';
 import { AuthRequest, canAccessDepartment } from '../middleware/auth';
 import { logAudit } from '../utils/audit';
 import { generateStockId } from '../utils/idGenerator';
-import { SAFE_USER_SELECT } from '../utils/projections';
+import { SAFE_PRODUCT_DETAIL, SAFE_USER_SELECT } from '../utils/projections';
 
 const router = Router();
 
@@ -89,7 +89,7 @@ router.get('/', async (req: AuthRequest, res: Response, next: NextFunction) => {
       prisma.stockDetail.count({ where: whereFilter }),
       prisma.stockDetail.findMany({
         where: whereFilter,
-        include: { product: { include: { category: true, department: true } }, currentLocation: true },
+        include: { product: { select: SAFE_PRODUCT_DETAIL }, currentLocation: true },
         orderBy: { createdAt: 'desc' },
         skip,
         take: limit,
@@ -107,7 +107,10 @@ router.get('/product/:productId', async (req: AuthRequest, res: Response, next: 
   try {
     const { productId } = req.params;
 
-    const product = await prisma.product.findUnique({ where: { id: productId } });
+    const product = await prisma.product.findUnique({
+      where: { id: productId },
+      select: { id: true, departmentId: true },
+    });
     if (!product) return res.status(404).json({ error: 'Product not found' });
 
     // Policy 7.1: Enforce department access for both single and multi-department users
@@ -174,7 +177,7 @@ router.get('/:id', async (req: AuthRequest, res: Response, next: NextFunction) =
   try {
     const stockDetail = await prisma.stockDetail.findUnique({
       where: { id: req.params.id },
-      include: { product: { include: { category: true, department: true } }, currentLocation: true, movementItems: true },
+      include: { product: { select: SAFE_PRODUCT_DETAIL }, currentLocation: true, movementItems: true },
     });
 
     if (!stockDetail) return res.status(404).json({ error: 'Stock detail not found' });
@@ -194,7 +197,7 @@ router.get('/:id/movements', async (req: AuthRequest, res: Response, next: NextF
   try {
     const stockDetail = await prisma.stockDetail.findUnique({
       where: { id: req.params.id },
-      include: { product: true },
+      select: { id: true, product: { select: { departmentId: true } } },
     });
     if (!stockDetail) return res.status(404).json({ error: 'Stock detail not found' });
 
@@ -288,7 +291,7 @@ router.post('/', async (req: AuthRequest, res: Response, next: NextFunction) => 
         checkedBy: checkedBy || null,
         notes: notes || null,
       },
-      include: { product: { include: { category: true, department: true } }, currentLocation: true },
+      include: { product: { select: SAFE_PRODUCT_DETAIL }, currentLocation: true },
     });
 
     await recalculateProductStock(stockDetail.productId);
@@ -314,7 +317,27 @@ router.put('/:id', async (req: AuthRequest, res: Response, next: NextFunction) =
 
     const stockDetail = await prisma.stockDetail.findUnique({
       where: { id: req.params.id },
-      include: { product: true },
+      select: {
+        id: true,
+        assetTag: true,
+        barcode: true,
+        modelNumber: true,
+        serialNumber: true,
+        macId: true,
+        dateStock: true,
+        condition: true,
+        warrantyExpiry: true,
+        warrantyNotes: true,
+        currentStatus: true,
+        currentLocationId: true,
+        brand: true,
+        itemType: true,
+        custodian: true,
+        lastCheckedDate: true,
+        checkedBy: true,
+        notes: true,
+        product: { select: { departmentId: true } },
+      },
     });
 
     if (!stockDetail) return res.status(404).json({ error: 'Stock detail not found' });
@@ -326,7 +349,7 @@ router.put('/:id', async (req: AuthRequest, res: Response, next: NextFunction) =
     const updated = await prisma.stockDetail.update({
       where: { id: req.params.id },
       data: buildStockDetailData(req.body, stockDetail),
-      include: { product: { include: { category: true, department: true } }, currentLocation: true },
+      include: { product: { select: SAFE_PRODUCT_DETAIL }, currentLocation: true },
     });
 
     if (currentStatus !== undefined) {
@@ -352,7 +375,12 @@ router.delete('/:id', async (req: AuthRequest, res: Response, next: NextFunction
   try {
     const stockDetail = await prisma.stockDetail.findUnique({
       where: { id: req.params.id },
-      include: { product: true },
+      select: {
+        id: true,
+        currentStatus: true,
+        productId: true,
+        product: { select: { departmentId: true } },
+      },
     });
 
     if (!stockDetail) return res.status(404).json({ error: 'Stock detail not found' });

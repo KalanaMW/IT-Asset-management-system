@@ -5,7 +5,7 @@
 import request from 'supertest';
 import app from '../app';
 import prisma from '../utils/prisma';
-import { SAFE_USER_SELECT, SAFE_PRODUCT_SUMMARY } from '../utils/projections';
+import { SAFE_PRODUCT_DETAIL, SAFE_PRODUCT_SUMMARY, SAFE_USER_SELECT } from '../utils/projections';
 import { superadmin, adminUser, DEPT, sign } from './testHelpers';
 
 jest.mock('../utils/prisma', () => {
@@ -144,6 +144,10 @@ describe('R4 Information Disclosure Controls (Member 04 — Policy 7.1–7.7)', 
       .set('Authorization', `Bearer ${sign(adminUser.id, 'admin')}`)
       .set('X-Department-Id', DEPT);
     expect(histRes.status).toBe(200);
+    expect(mp.stockDetail.findUnique).toHaveBeenCalledWith({
+      where: { id: 'sd-1' },
+      select: { id: true, product: { select: { departmentId: true } } },
+    });
     expect(mp.stockMovementItem.findMany).toHaveBeenCalledWith(
       expect.objectContaining({
         include: expect.objectContaining({
@@ -151,6 +155,64 @@ describe('R4 Information Disclosure Controls (Member 04 — Policy 7.1–7.7)', 
         }),
       }),
     );
+  });
+
+  test('Policy 7.7: stock-detail responses use an allowlisted product projection', async () => {
+    mp.user.findUnique.mockResolvedValue(adminUser);
+    const listRes = await request(app)
+      .get('/api/stock-details')
+      .set('Authorization', `Bearer ${sign(adminUser.id, 'admin')}`)
+      .set('X-Department-Id', DEPT);
+
+    expect(listRes.status).toBe(200);
+    expect(mp.stockDetail.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        include: expect.objectContaining({
+          product: { select: SAFE_PRODUCT_DETAIL },
+        }),
+      }),
+    );
+
+    mp.stockDetail.findUnique.mockResolvedValue({
+      id: 'sd-safe',
+      product: {
+        id: 'product-safe',
+        sku: 'SKU-1',
+        name: 'Laptop',
+        description: 'Department laptop',
+        categoryId: 'category-1',
+        departmentId: DEPT,
+        unit: 'pcs',
+        supplier: 'Approved supplier',
+        unitPrice: 1200,
+        status: 'active',
+        category: { id: 'category-1', name: 'Computers' },
+        department: { id: DEPT, name: 'IT' },
+      },
+      currentLocation: null,
+      movementItems: [],
+    });
+
+    const res = await request(app)
+      .get('/api/stock-details/sd-safe')
+      .set('Authorization', `Bearer ${sign(adminUser.id, 'admin')}`)
+      .set('X-Department-Id', DEPT);
+
+    expect(res.status).toBe(200);
+    expect(mp.stockDetail.findUnique).toHaveBeenCalledWith(
+      expect.objectContaining({
+        include: expect.objectContaining({
+          product: { select: SAFE_PRODUCT_DETAIL },
+        }),
+      }),
+    );
+    expect(res.body.product).toMatchObject({
+      sku: 'SKU-1',
+      supplier: 'Approved supplier',
+      unitPrice: 1200,
+      category: { name: 'Computers' },
+      department: { name: 'IT' },
+    });
   });
 
   // Policy 7.3: Block direct /export/csv for non-superadmin across all 4 routes

@@ -20,3 +20,18 @@ export const SAFE_PRODUCT_SUMMARY = {
   status: true,
   departmentId: true,
 } as const;
+
+export const SAFE_PRODUCT_DETAIL = {
+  id: true,
+  sku: true,
+  name: true,
+  description: true,
+  categoryId: true,
+  departmentId: true,
+  unit: true,
+  supplier: true,
+  unitPrice: true,
+  status: true,
+  category: { select: { id: true, name: true } },
+  department: { select: { id: true, name: true } },
+} as const;
