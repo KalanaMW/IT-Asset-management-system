@@ -152,10 +152,17 @@ router.delete('/:id', async (req: AuthRequest, res: Response, next: NextFunction
   }
 });
 
-// Export locations as CSV
+// Export locations as CSV — Policy 7.3: superadmin only (admins must use /api/export-requests approval workflow)
 router.get('/export/csv', async (req: AuthRequest, res: Response, next: NextFunction) => {
   try {
+    if (req.userRole !== 'superadmin') {
+      return res.status(403).json({
+        error: 'Direct CSV export requires superadmin role. Submit an export request via /api/export-requests.',
+      });
+    }
+    const qDepartmentId = req.query.departmentId as string | undefined;
     const locations = await prisma.location.findMany({
+      where: qDepartmentId ? { departmentId: qDepartmentId } : {},
       select: { id: true, name: true, type: true, parentId: true, notes: true, departmentId: true },
     });
     sendCsv(res, locations, 'locations.csv');

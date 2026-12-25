@@ -84,6 +84,7 @@ enum RequestStatus {
   pending
   approved
   rejected
+  expired
 }
 
 model Department {
@@ -227,8 +228,9 @@ model StockMovement {
   toDepartment    Department? @relation("MovementToDepartment", fields: [toDepartmentId], references: [id], onDelete: SetNull)
   userId          String
   user            User       @relation(fields: [userId], references: [id], onDelete: Cascade)
-  items           StockMovementItem[] // Line items in this movement
-  createdAt       DateTime   @default(now())
+  items                 StockMovementItem[] // Line items in this movement
+  reversedByMovementId  String?    @unique  // Atomic single-reversal lock (Policy 5.3)
+  createdAt             DateTime   @default(now())
   updatedAt       DateTime   @updatedAt
 
   @@index([createdAt])
@@ -313,18 +315,26 @@ model DeployedStock {
 }
 
 model AuditLog {
-  id         String   @id @default(cuid())
-  userId     String?
-  action     String   // CREATE, UPDATE, DELETE, STOCK_IN, STOCK_OUT, LOGIN, etc.
-  entityType String   // product, category, location, stock_movement, floor_plan, user
-  entityId   String
-  changes    String?  // JSON snapshot of what changed
-  oldValues  String?  // JSON snapshot before change
-  newValues  String?  // JSON snapshot after change
-  ipAddress  String?
-  userAgent  String?
-  requestId  String?
-  createdAt  DateTime @default(now())
+  id           String   @id @default(cuid())
+  userId       String?
+  actorRole    String?  // superadmin, admin, staff, system
+  departmentId String?
+  action       String   // CREATE, UPDATE, DELETE, APPROVE, REJECT, EXPORT_DOWNLOAD, AUTH_DENIED_401, ACCESS_DENIED_403, etc.
+  entityType   String   // product, category, location, stock_movement, delete_request, edit_request, export_request, user
+  entityId     String
+  changes      String?  // JSON snapshot of what changed
+  oldValues    String?  // JSON snapshot before change
+  newValues    String?  // JSON snapshot after change
+  ipAddress    String?
+  userAgent    String?
+  requestId    String?
+  prevHash     String?  // SHA-256 hash of previous AuditLog entry (tamper-evident chain)
+  entryHash    String?  // SHA-256 hash of this entry + prevHash
+  createdAt    DateTime @default(now())
+
+  @@index([departmentId])
+  @@index([createdAt])
+  @@index([action])
 }
 
 model FloorPlan {
@@ -486,9 +496,11 @@ model ImportRequest {
   requestNo    String?     @unique  // e.g., REQ-2026-000001 (auto-generated)
   type         String      // 'csv_import' | 'product_add'
   status       RequestStatus @default(pending)
-  productIds   String[]
-  csvImportId  String?
-  label        String?
+  productIds    String[]
+  csvImportId   String?
+  stagedPayload String?     // JSON staged import rows awaiting superadmin approval (Policy 5.5)
+  payloadSha256 String?     // SHA-256 hex digest of stagedPayload verified on approval (Policy 5.5)
+  label         String?
   submittedBy  String
   submitter    User        @relation("importSubmittedBy", fields: [submittedBy], references: [id])
   departmentId String?

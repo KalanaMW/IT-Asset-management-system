@@ -4,6 +4,7 @@ import { authMiddleware, AuthRequest } from '../middleware/auth';
 import crypto from 'crypto';
 import bcrypt from 'bcryptjs';
 import { validatePassword } from '../utils/passwordPolicy';
+import { claimInviteAtomically } from '../utils/inviteHelper';
 
 const router = Router();
 
@@ -130,37 +131,25 @@ router.post('/redeem', async (req: Request, res: Response, next: NextFunction) =
 
     // Policy 4.5: Atomic single-use invite redemption + user creation inside a single transaction
     const user = await prisma.$transaction(async (tx) => {
-      const now = new Date();
-      const invite = await tx.inviteCode.findUnique({ where: { code } });
-      if (!invite) throw Object.assign(new Error('Invalid invite code'), { status: 404 });
-      if (invite.usedAt) throw Object.assign(new Error('Invite already used'), { status: 409 });
-      if (now > invite.expiresAt) throw Object.assign(new Error('Invite expired'), { status: 400 });
-
       const existingUser = await tx.user.findUnique({ where: { email } });
       if (existingUser) {
         throw Object.assign(new Error('Email already registered'), { status: 400 });
       }
 
-      const claimed = await tx.inviteCode.updateMany({
-        where: { id: invite.id, usedAt: null, expiresAt: { gt: now } },
-        data: { usedAt: now, usedBy: 'claiming' },
-      });
-      if (claimed.count !== 1) {
-        throw Object.assign(new Error('Invite already used'), { status: 409 });
-      }
+      const claimed = await claimInviteAtomically(tx, code, 404);
 
       const created = await tx.user.create({
         data: {
           name,
           email,
           passwordHash: hashedPassword,
-          role: invite.role as 'admin' | 'staff',
+          role: claimed.role as 'admin' | 'staff',
           initialSetupComplete: true,
         },
       });
 
       await tx.inviteCode.update({
-        where: { id: invite.id },
+        where: { id: claimed.id },
         data: { usedBy: created.id },
       });
 

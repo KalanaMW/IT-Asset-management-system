@@ -10,6 +10,7 @@ jest.mock('../utils/prisma', () => {
       findUnique: jest.fn(),
       create:     jest.fn(),
       update:     jest.fn().mockResolvedValue({}),
+      updateMany: jest.fn().mockResolvedValue({ count: 1 }),
       findMany:   jest.fn().mockResolvedValue([]),
       count:      jest.fn().mockResolvedValue(0),
     },
@@ -164,11 +165,10 @@ describe('PUT /api/stock-movements/:id — lifecycle guards', () => {
     expect(res.status).toBe(200);
   });
 
-  it('allows pending → cancelled status transition', async () => {
+  it('rejects pending → cancelled status transition via PUT (Policy 5.3: must use DELETE /:id)', async () => {
     mockMovFQ().mockResolvedValue(makeMovement('pending'));
-    mockMovUp().mockResolvedValue({ ...makeMovement('cancelled') });
     const res = await put('mvt-pending-1', { status: 'cancelled' });
-    expect(res.status).toBe(200);
+    expect(res.status).toBe(400);
   });
 
   it('returns 400 for an invalid status value', async () => {

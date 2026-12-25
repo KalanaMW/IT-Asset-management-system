@@ -25,7 +25,10 @@ jest.mock('../utils/prisma', () => {
     },
     adminDepartment: { findMany: jest.fn().mockResolvedValue([]) },
     staffDepartment: { findMany: jest.fn().mockResolvedValue([]) },
-    auditLog: { create: jest.fn().mockResolvedValue({}) },
+    auditLog: {
+      findFirst: jest.fn().mockResolvedValue(null),
+      create: jest.fn().mockResolvedValue({}),
+    },
   };
   mock.$transaction = jest.fn(async (cb: any) => (typeof cb === 'function' ? cb(mock) : cb));
   return { __esModule: true, default: mock };
@@ -58,6 +61,7 @@ const baseUser = {
 describe('R1 Spoofing Identity Controls (Member 01 — Policy 4.1–4.7)', () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    mp.auditLog.findFirst.mockResolvedValue(null);
     mp.auditLog.create.mockResolvedValue({});
     mp.adminDepartment.findMany.mockResolvedValue([]);
     mp.staffDepartment.findMany.mockResolvedValue([{ departmentId: 'dept-1' }]);
@@ -228,5 +232,108 @@ describe('R1 Spoofing Identity Controls (Member 01 — Policy 4.1–4.7)', () =>
     expect(res.status).toBe(200);
     expect(res.body.created).toBe(true);
     expect(res.body.temporaryPassword).toBeUndefined();
+  });
+
+  // Policy 4.2, 4.3, 4.5: Register atomic invite redemption, invites/redeem happy & error paths, initial setup & logout fallback
+  test('Policy 4.2, 4.3 & 4.5: register & invite redeem enforce atomic single-use invites, cookie-only JWTs, and setup revocation', async () => {
+    // 1. POST /api/auth/register with valid inviteCode -> 200, cookie-only JWT, marks invite usedBy created.id
+    const future = new Date(Date.now() + 60 * 60 * 1000);
+    mp.user.findUnique.mockResolvedValueOnce(null);
+    mp.inviteCode.findUnique.mockResolvedValueOnce({ id: 'inv-ok', code: 'GOOD1', role: 'admin', usedAt: null, expiresAt: future });
+    mp.inviteCode.updateMany.mockResolvedValueOnce({ count: 1 });
+    mp.user.create.mockResolvedValueOnce({ id: 'u-new', name: 'Bob', email: 'bob@ims.local', role: 'admin', departmentId: null, initialSetupComplete: true, tokenVersion: 0 });
+    mp.inviteCode.update.mockResolvedValueOnce({ id: 'inv-ok', usedBy: 'u-new' });
+
+    const regOk = await request(app)
+      .post('/api/auth/register')
+      .send({ name: 'Bob', email: 'bob@ims.local', password: 'StrongPassword1!', inviteCode: 'GOOD1' });
+    expect(regOk.status).toBe(200);
+    expect(regOk.body.token).toBeUndefined();
+    expect(regOk.headers['set-cookie']).toBeDefined();
+
+    // 2. Register invite error paths: invalid (400), already used (409), expired (400), concurrent race (409)
+    mp.user.findUnique.mockResolvedValueOnce(null);
+    mp.inviteCode.findUnique.mockResolvedValueOnce(null);
+    const regBad = await request(app)
+      .post('/api/auth/register')
+      .send({ name: 'Bob', email: 'b2@ims.local', password: 'StrongPassword1!', inviteCode: 'NOPE' });
+    expect(regBad.status).toBe(400);
+
+    mp.user.findUnique.mockResolvedValueOnce(null);
+    mp.inviteCode.findUnique.mockResolvedValueOnce({ id: 'inv-u', code: 'USED', role: 'staff', usedAt: new Date(), expiresAt: future });
+    const regUsed = await request(app)
+      .post('/api/auth/register')
+      .send({ name: 'Bob', email: 'b3@ims.local', password: 'StrongPassword1!', inviteCode: 'USED' });
+    expect(regUsed.status).toBe(409);
+
+    mp.user.findUnique.mockResolvedValueOnce(null);
+    mp.inviteCode.findUnique.mockResolvedValueOnce({ id: 'inv-e', code: 'EXP', role: 'staff', usedAt: null, expiresAt: new Date(Date.now() - 1000) });
+    const regExp = await request(app)
+      .post('/api/auth/register')
+      .send({ name: 'Bob', email: 'b4@ims.local', password: 'StrongPassword1!', inviteCode: 'EXP' });
+    expect(regExp.status).toBe(400);
+
+    mp.user.findUnique.mockResolvedValueOnce(null);
+    mp.inviteCode.findUnique.mockResolvedValueOnce({ id: 'inv-r', code: 'RACE', role: 'staff', usedAt: null, expiresAt: future });
+    mp.inviteCode.updateMany.mockResolvedValueOnce({ count: 0 });
+    const regRace = await request(app)
+      .post('/api/auth/register')
+      .send({ name: 'Bob', email: 'b5@ims.local', password: 'StrongPassword1!', inviteCode: 'RACE' });
+    expect(regRace.status).toBe(409);
+
+    // 3. POST /api/invites/redeem happy path (201) + duplicate email (400) + missing invite (404)
+    mp.inviteCode.findUnique.mockResolvedValueOnce({ id: 'inv-2', code: 'GOOD2', role: 'staff', usedAt: null, expiresAt: future });
+    mp.user.findUnique.mockResolvedValueOnce(null);
+    mp.inviteCode.updateMany.mockResolvedValueOnce({ count: 1 });
+    mp.user.create.mockResolvedValueOnce({ id: 'u-inv', name: 'Carol', email: 'carol@ims.local', role: 'staff' });
+    mp.inviteCode.update.mockResolvedValueOnce({ id: 'inv-2', usedBy: 'u-inv' });
+    const redOk = await request(app)
+      .post('/api/invites/redeem')
+      .send({ code: 'GOOD2', name: 'Carol', email: 'carol@ims.local', password: 'StrongPassword1!' });
+    expect(redOk.status).toBe(201);
+
+    mp.user.findUnique.mockResolvedValueOnce({ id: 'existing' });
+    const redDup = await request(app)
+      .post('/api/invites/redeem')
+      .send({ code: 'GOOD2', name: 'Carol', email: 'carol@ims.local', password: 'StrongPassword1!' });
+    expect(redDup.status).toBe(400);
+
+    mp.user.findUnique.mockResolvedValueOnce(null);
+    mp.inviteCode.findUnique.mockResolvedValueOnce(null);
+    const red404 = await request(app)
+      .post('/api/invites/redeem')
+      .send({ code: 'MISSING', name: 'Carol', email: 'carol@ims.local', password: 'StrongPassword1!' });
+    expect(red404.status).toBe(404);
+
+    // 4. POST /api/auth/complete-initial-setup increments tokenVersion & sets cookie without JSON token
+    const saUninit = {
+      id: 'sa-init',
+      name: 'Super',
+      email: 'init@ims.local',
+      role: 'superadmin',
+      departmentId: null,
+      initialSetupComplete: false,
+      tokenVersion: 0,
+      lockedUntil: null,
+      adminDepartments: [],
+      staffDepartments: [],
+    };
+    mp.user.findUnique.mockImplementation(async ({ where }: any) => {
+      if (where.id === 'sa-init') return saUninit;
+      return null;
+    });
+    mp.user.update.mockResolvedValueOnce({ ...saUninit, email: 'sa-new@ims.local', name: 'Admin Final', initialSetupComplete: true, tokenVersion: 1 });
+    const setupRes = await request(app)
+      .post('/api/auth/complete-initial-setup')
+      .set('Authorization', `Bearer ${sign('sa-init', 'superadmin', 0)}`)
+      .send({ newEmail: 'sa-new@ims.local', newPassword: 'StrongPassword1!', newName: 'Admin Final' });
+    expect(setupRes.status).toBe(200);
+    expect(setupRes.body.token).toBeUndefined();
+
+    // 5. Logout with invalid token gracefully clears cookie (200)
+    const badLogout = await request(app)
+      .post('/api/auth/logout')
+      .set('Authorization', 'Bearer malformed.jwt.token');
+    expect(badLogout.status).toBe(200);
   });
 });

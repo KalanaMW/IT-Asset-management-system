@@ -16,6 +16,7 @@ import {
   JWT_EXPIRY,
 } from '../middleware/auth';
 import { validatePassword } from '../utils/passwordPolicy';
+import { claimInviteAtomically } from '../utils/inviteHelper';
 
 const router = Router();
 
@@ -148,22 +149,9 @@ router.post('/register', authLimiter, async (req: Request, res: Response, next: 
       let claimedInviteId: string | null = null;
 
       if (inviteCode) {
-        const now = new Date();
-        const invite = await tx.inviteCode.findUnique({ where: { code: inviteCode } });
-        if (!invite) throw Object.assign(new Error('Invalid invite code'), { status: 400 });
-        if (invite.usedAt) throw Object.assign(new Error('Invite already used'), { status: 409 });
-        if (now > invite.expiresAt) throw Object.assign(new Error('Invite expired'), { status: 400 });
-
-        const claimResult = await tx.inviteCode.updateMany({
-          where: { id: invite.id, usedAt: null, expiresAt: { gt: now } },
-          data: { usedAt: now, usedBy: 'claiming' },
-        });
-        if (claimResult.count !== 1) {
-          throw Object.assign(new Error('Invite already used'), { status: 409 });
-        }
-
-        role = invite.role;
-        claimedInviteId = invite.id;
+        const claimed = await claimInviteAtomically(tx, inviteCode, 400);
+        role = claimed.role as UserRole;
+        claimedInviteId = claimed.id;
       }
 
       const created = await tx.user.create({
