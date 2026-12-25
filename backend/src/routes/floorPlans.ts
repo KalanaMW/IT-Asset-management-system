@@ -784,14 +784,45 @@ function correctRegeneratedLayoutIssues(
   return corrected;
 }
 
-// Get all floor plans
-// ?summary=true — returns metadata only (no objects); use GET /:id for full data
+// Policy 8.3: Floor-plan pagination, fault-tolerant JSON parsing, complexity caps, and concurrency lock
+export const MAX_FLOOR_PLANS_PAGE_LIMIT = 50;
+export const MAX_AUTO_GEN_PLANS = 4;
+export const MAX_AUTO_GEN_FLOORS = 6;
+export const MAX_FLOORPLAN_CSV_ROWS = 100;
+
+const activeGenerations = new Set<string>();
+
+export function resetActiveGenerations(): void {
+  activeGenerations.clear();
+}
+
+export function lockDepartmentGenerationForTest(departmentId: string): void {
+  activeGenerations.add(departmentId);
+}
+
+export function safeParsePlanJson(raw: string | null | undefined): { objects: any[]; parseError: boolean } {
+  try {
+    const parsed = JSON.parse(raw || '[]');
+    return { objects: Array.isArray(parsed) ? parsed : [], parseError: false };
+  } catch {
+    return { objects: [], parseError: true };
+  }
+}
+
+// Get all floor plans — mandatory pagination (max 50), summary metadata by default, fault-tolerant JSON parsing (Policy 8.3)
 router.get('/', async (req: AuthRequest, res: Response, next: NextFunction) => {
   try {
     const departmentFilter = getDepartmentFilter(req);
-    const summary = req.query.summary === 'true';
+    const includeObjects = req.query.includeObjects === 'true';
+    const page = Math.max(1, Number.parseInt(req.query.page as string, 10) || 1);
+    const requestedLimit = Number.parseInt(req.query.limit as string, 10) || 20;
+    const maxAllowed = includeObjects ? 10 : MAX_FLOOR_PLANS_PAGE_LIMIT;
+    const limit = Math.min(Math.max(1, requestedLimit), maxAllowed);
+    const skip = (page - 1) * limit;
 
-    if (summary) {
+    const total = await prisma.floorPlan.count({ where: departmentFilter });
+
+    if (!includeObjects) {
       const plans = await prisma.floorPlan.findMany({
         where: departmentFilter,
         select: {
@@ -808,36 +839,44 @@ router.get('/', async (req: AuthRequest, res: Response, next: NextFunction) => {
           updatedAt: true,
           location: { select: { id: true, name: true } },
         },
+        orderBy: { createdAt: 'desc' },
+        skip,
+        take: limit,
       });
-      return res.json(plans);
+      return res.json({ data: plans, total, page, limit });
     }
 
     const floorPlans = await prisma.floorPlan.findMany({
       where: departmentFilter,
       include: { location: true },
+      orderBy: { createdAt: 'desc' },
+      skip,
+      take: limit,
     });
 
-    const parsed = floorPlans.map((plan) => ({
-      ...plan,
-      objects: JSON.parse(plan.planJson || '[]'),
-    }));
+    const parsed = floorPlans.map((plan) => {
+      const { objects, parseError } = safeParsePlanJson(plan.planJson);
+      return { ...plan, objects, ...(parseError ? { parseError: true } : {}) };
+    });
 
-    res.json(parsed);
+    res.json({ data: parsed, total, page, limit });
   } catch (error) {
     next(error);
   }
 });
 
-// Find the first floor plan containing a linked location
+// Find the first floor plan containing a linked location — bounded & fault-tolerant (Policy 8.3)
 router.get('/by-location/:locationId', async (req: AuthRequest, res: Response, next: NextFunction) => {
   try {
     const floorPlans = await prisma.floorPlan.findMany({
       where: getDepartmentFilter(req),
       include: { location: true },
+      orderBy: { createdAt: 'desc' },
+      take: 100,
     });
 
     for (const plan of floorPlans) {
-      const objects = JSON.parse(plan.planJson || '[]');
+      const { objects } = safeParsePlanJson(plan.planJson);
       const matchingObject = objects.find((obj: any) => obj.linkedLocationId === req.params.locationId);
 
       if (matchingObject) {
@@ -914,6 +953,9 @@ router.post('/import/csv', async (req: AuthRequest, res: Response, next: NextFun
     }
 
     const rows = csvToJson<any>(req.body.csv);
+    if (rows.length > MAX_FLOORPLAN_CSV_ROWS) {
+      return res.status(400).json({ error: `CSV import exceeds maximum ${MAX_FLOORPLAN_CSV_ROWS} floor plans per request` });
+    }
     const created = [];
     const errors = [];
 
@@ -958,8 +1000,9 @@ router.post('/import/csv', async (req: AuthRequest, res: Response, next: NextFun
   }
 });
 
-// Auto-generate floor plans from the department's current locations
+// Auto-generate floor plans — complexity caps (max 4 plans x 6 floors) & per-department concurrency lock (Policy 8.3)
 router.post('/auto-generate', async (req: AuthRequest, res: Response, next: NextFunction) => {
+  let lockDepartmentId: string | null = null;
   try {
     if (req.userRole !== 'admin' && req.userRole !== 'superadmin') {
       return res.status(403).json({ error: 'Only admins can generate floor plans' });
@@ -969,8 +1012,28 @@ router.post('/auto-generate', async (req: AuthRequest, res: Response, next: Next
     if (!departmentId) {
       return res.status(400).json({ error: 'Select a department before auto-generating floor plans' });
     }
+
     const requestedCount = Number.parseInt(req.body.count, 10);
-    const planCount = Number.isFinite(requestedCount) ? Math.max(1, Math.min(12, requestedCount)) : 3;
+    if (Number.isFinite(requestedCount) && requestedCount > MAX_AUTO_GEN_PLANS) {
+      return res.status(400).json({ error: `count exceeds maximum allowed limit of ${MAX_AUTO_GEN_PLANS} plans per generation` });
+    }
+    const requestedFloorCountPre = Number.parseInt(req.body.floorCount, 10);
+    if (Number.isFinite(requestedFloorCountPre) && requestedFloorCountPre > MAX_AUTO_GEN_FLOORS) {
+      return res.status(400).json({ error: `floorCount exceeds maximum allowed limit of ${MAX_AUTO_GEN_FLOORS} floors per building` });
+    }
+    if (Array.isArray(req.body.floorTemplates) && req.body.floorTemplates.length > MAX_AUTO_GEN_FLOORS) {
+      return res.status(400).json({ error: `floorTemplates exceeds maximum allowed limit of ${MAX_AUTO_GEN_FLOORS} floors` });
+    }
+
+    // Policy 8.3: Prevent concurrent CPU-heavy floor plan generations for the same department
+    if (activeGenerations.has(departmentId)) {
+      res.setHeader('Retry-After', '30');
+      return res.status(429).json({ error: 'Floor plan generation is already in progress for this department. Please retry shortly.' });
+    }
+    activeGenerations.add(departmentId);
+    lockDepartmentId = departmentId;
+
+    const planCount = Number.isFinite(requestedCount) ? Math.max(1, Math.min(MAX_AUTO_GEN_PLANS, requestedCount)) : 3;
     const requestedTemplates: unknown[] = Array.isArray(req.body.templates) ? req.body.templates : [];
     const allowedTemplates = new Set(FLOORPLAN_KNOWLEDGE.imsUseful);
     const selectedTemplates = (requestedTemplates.length > 0 ? requestedTemplates : DEFAULT_AUTO_GENERATE_TEMPLATES)
@@ -1001,8 +1064,8 @@ router.post('/auto-generate', async (req: AuthRequest, res: Response, next: Next
       const verticalAccess: 'stairs' | 'elevator' | 'both' = requestedVerticalAccess;
       const requestedFloorCount = Number.parseInt(req.body.floorCount, 10);
       const floorCount = Number.isFinite(requestedFloorCount)
-        ? Math.max(1, Math.min(12, requestedFloorCount))
-        : requestedFloorTemplates.length;
+        ? Math.max(1, Math.min(MAX_AUTO_GEN_FLOORS, requestedFloorCount))
+        : Math.min(MAX_AUTO_GEN_FLOORS, requestedFloorTemplates.length);
       const floorTemplates = Array.from({ length: floorCount }, (_, index) => {
         const requestedTemplate = requestedFloorTemplates[index];
         if (typeof requestedTemplate === 'string' && allowedTemplates.has(requestedTemplate)) {
@@ -1297,10 +1360,14 @@ router.post('/auto-generate', async (req: AuthRequest, res: Response, next: Next
     res.status(201).json({
       created,
       avgScore,
-      message: `Generated ${created.length} floor plan${created.length === 1 ? '' : 's'} with ${locations.length} linked locations â€” avg layout score: ${avgScore}%`,
+      message: `Generated ${created.length} floor plan${created.length === 1 ? '' : 's'} with ${locations.length} linked locations — avg layout score: ${avgScore}%`,
     });
   } catch (error) {
     next(error);
+  } finally {
+    if (lockDepartmentId) {
+      activeGenerations.delete(lockDepartmentId);
+    }
   }
 });
 

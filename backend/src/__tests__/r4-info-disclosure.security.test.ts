@@ -54,8 +54,12 @@ jest.mock('../utils/prisma', () => {
     deleteRequest: { count: jest.fn().mockResolvedValue(0), findMany: jest.fn().mockResolvedValue([]) },
     passwordChangeRequest: { count: jest.fn().mockResolvedValue(0), findMany: jest.fn().mockResolvedValue([]) },
     editRequest: { count: jest.fn().mockResolvedValue(0), findMany: jest.fn().mockResolvedValue([]) },
-    auditLog: { create: jest.fn().mockResolvedValue({}) },
+    auditLog: {
+      findFirst: jest.fn().mockResolvedValue(null),
+      create: jest.fn().mockResolvedValue({}),
+    },
   };
+  mock.$transaction = jest.fn(async (cb: any) => (typeof cb === 'function' ? cb(mock) : cb));
   return { __esModule: true, default: mock };
 });
 
@@ -72,6 +76,7 @@ const multiDeptAdmin = {
 describe('R4 Information Disclosure Controls (Member 04 — Policy 7.1–7.7)', () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    mp.auditLog.findFirst.mockResolvedValue(null);
     mp.auditLog.create.mockResolvedValue({});
   });
 
@@ -239,6 +244,16 @@ describe('R4 Information Disclosure Controls (Member 04 — Policy 7.1–7.7)', 
       .set('Authorization', `Bearer ${sign(adminUser.id, 'admin')}`);
     expect(okRes.status).toBe(200);
     expect(okRes.headers['cache-control']).toMatch(/no-store/i);
+
+    // Multi-department admin must select a single specific department before creating export request
+    mp.user.findUnique.mockResolvedValue(multiDeptAdmin);
+    const multiDeptCreate = await request(app)
+      .post('/api/export-requests')
+      .set('Authorization', `Bearer ${sign(multiDeptAdmin.id, 'admin')}`)
+      .set('X-Department-Id', 'all-departments')
+      .send({ type: 'products', label: 'Cross-Dept Export' });
+    expect(multiDeptCreate.status).toBe(400);
+    expect(multiDeptCreate.body.error).toMatch(/specific department/i);
   });
 
   // Policy 7.4: Block ?role=superadmin override, filter unrelated departments, uniform 403 anti-enumeration

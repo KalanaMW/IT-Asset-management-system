@@ -2,6 +2,7 @@ import { Router, Response, NextFunction } from 'express';
 import prisma from '../utils/prisma';
 import { authMiddleware, AuthRequest } from '../middleware/auth';
 import { jsonToCsv } from '../utils/csv';
+import { logAudit, getRequestMeta } from '../utils/audit';
 
 const router = Router();
 
@@ -65,29 +66,62 @@ router.post('/', authMiddleware, async (req: AuthRequest, res: Response, next: N
       return res.status(400).json({ error: `Invalid export type. Allowed: ${ALLOWED_EXPORT_TYPES.join(', ')}` });
     }
 
-    const scopedDepartmentIds = req.departmentId
-      ? [req.departmentId]
-      : (req.accessibleDepartmentIds || []);
-    if (scopedDepartmentIds.length === 0) {
+    // Policy 7.3: Enforce single-department export scope so ExportRequest.departmentId
+    // maps 1-to-1 to the exported rows and download-time revocation checks cannot be bypassed
+    const accessibleDepts = req.accessibleDepartmentIds || [];
+    if (accessibleDepts.length === 0) {
       return res.status(403).json({ error: 'No assigned department available for export' });
+    }
+    let targetDepartmentId = req.departmentId;
+    if (!targetDepartmentId) {
+      if (accessibleDepts.length === 1) {
+        targetDepartmentId = accessibleDepts[0];
+      } else {
+        return res.status(400).json({
+          error: 'Select a specific department (X-Department-Id) before creating an export request',
+        });
+      }
+    }
+    if (!accessibleDepts.includes(targetDepartmentId)) {
+      return res.status(403).json({ error: 'Access denied for selected department' });
     }
 
     // Policy 7.3: Ignore any client-supplied csvData and generate strictly server-side
-    const serverCsvData = await generateScopedCsv(type as ExportType, scopedDepartmentIds);
+    const serverCsvData = await generateScopedCsv(type as ExportType, [targetDepartmentId]);
+    const sanitizedLabel = String(label).slice(0, 200);
 
-    const exportRequest = await prisma.exportRequest.create({
-      data: {
-        type,
-        label: String(label).slice(0, 200),
-        csvData: serverCsvData,
-        requestedBy: req.userId!,
-        departmentId: req.departmentId || scopedDepartmentIds[0],
-        status: 'pending',
-      },
-      include: {
-        requester: { select: { id: true, name: true, email: true } },
-        department: { select: { id: true, name: true } },
-      },
+    const exportRequest = await prisma.$transaction(async (tx) => {
+      const created = await tx.exportRequest.create({
+        data: {
+          type,
+          label: sanitizedLabel,
+          csvData: serverCsvData,
+          requestedBy: req.userId!,
+          departmentId: targetDepartmentId,
+          status: 'pending',
+        },
+        include: {
+          requester: { select: { id: true, name: true, email: true } },
+          department: { select: { id: true, name: true } },
+        },
+      });
+
+      await logAudit({
+        userId: req.userId,
+        action: 'EXPORT_REQUEST_CREATE',
+        entityType: 'export_request',
+        entityId: created.id,
+        newValues: {
+          type,
+          label: sanitizedLabel,
+          byteSize: Buffer.byteLength(serverCsvData, 'utf8'),
+        },
+        ...getRequestMeta(req),
+        departmentId: targetDepartmentId,
+        strict: true,
+      }, tx);
+
+      return created;
     });
 
     // Policy 7.3: Never echo raw csvData in creation response prior to superadmin approval
@@ -145,13 +179,29 @@ router.patch('/:id/approve', authMiddleware, async (req: AuthRequest, res: Respo
       return res.status(400).json({ error: 'Request already reviewed' });
     }
 
-    const updated = await prisma.exportRequest.update({
-      where: { id: req.params.id },
-      data: { status: 'approved', reviewedBy: req.userId, reviewedAt: new Date() },
-      include: {
-        requester: { select: { id: true, name: true, email: true } },
-        reviewer: { select: { id: true, name: true, email: true } },
-      },
+    const updated = await prisma.$transaction(async (tx) => {
+      const reviewed = await tx.exportRequest.update({
+        where: { id: req.params.id },
+        data: { status: 'approved', reviewedBy: req.userId, reviewedAt: new Date() },
+        include: {
+          requester: { select: { id: true, name: true, email: true } },
+          reviewer: { select: { id: true, name: true, email: true } },
+        },
+      });
+
+      await logAudit({
+        userId: req.userId,
+        action: 'EXPORT_REQUEST_APPROVE',
+        entityType: 'export_request',
+        entityId: exportRequest.id,
+        oldValues: { status: exportRequest.status },
+        newValues: { status: 'approved', reviewedBy: req.userId },
+        ...getRequestMeta(req),
+        departmentId: exportRequest.departmentId ?? req.departmentId ?? null,
+        strict: true,
+      }, tx);
+
+      return reviewed;
     });
 
     const { csvData: _, ...sanitized } = updated;
@@ -175,13 +225,29 @@ router.patch('/:id/reject', authMiddleware, async (req: AuthRequest, res: Respon
       return res.status(400).json({ error: 'Request already reviewed' });
     }
 
-    const updated = await prisma.exportRequest.update({
-      where: { id: req.params.id },
-      data: { status: 'rejected', rejectionReason: rejectionReason || null, reviewedBy: req.userId, reviewedAt: new Date() },
-      include: {
-        requester: { select: { id: true, name: true, email: true } },
-        reviewer: { select: { id: true, name: true, email: true } },
-      },
+    const updated = await prisma.$transaction(async (tx) => {
+      const reviewed = await tx.exportRequest.update({
+        where: { id: req.params.id },
+        data: { status: 'rejected', rejectionReason: rejectionReason || null, reviewedBy: req.userId, reviewedAt: new Date() },
+        include: {
+          requester: { select: { id: true, name: true, email: true } },
+          reviewer: { select: { id: true, name: true, email: true } },
+        },
+      });
+
+      await logAudit({
+        userId: req.userId,
+        action: 'EXPORT_REQUEST_REJECT',
+        entityType: 'export_request',
+        entityId: exportRequest.id,
+        oldValues: { status: exportRequest.status },
+        newValues: { status: 'rejected', rejectionReason: rejectionReason || null, reviewedBy: req.userId },
+        ...getRequestMeta(req),
+        departmentId: exportRequest.departmentId ?? req.departmentId ?? null,
+        strict: true,
+      }, tx);
+
+      return reviewed;
     });
 
     const { csvData: _, ...sanitized } = updated;
@@ -218,6 +284,19 @@ router.get('/:id/download', authMiddleware, async (req: AuthRequest, res: Respon
     }
 
     const filename = `${exportRequest.type}-export-${exportRequest.id.slice(0, 8)}.csv`;
+
+    // Policy 6.1 & 6.4: Strictly audit every export download before streaming data
+    await logAudit({
+      userId: req.userId,
+      action: 'EXPORT_DOWNLOAD',
+      entityType: 'export_request',
+      entityId: exportRequest.id,
+      newValues: { type: exportRequest.type, label: exportRequest.label, filename },
+      ...getRequestMeta(req),
+      departmentId: exportRequest.departmentId ?? req.departmentId ?? null,
+      strict: true,
+    });
+
     res.setHeader('Content-Type', 'text/csv');
     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');

@@ -1,6 +1,7 @@
 import { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
 import prisma from '../utils/prisma';
+import { logAudit, getRequestMeta } from '../utils/audit';
 
 
 export interface AuthRequest extends Request {
@@ -43,7 +44,10 @@ export const authMiddleware = async (req: AuthRequest, res: Response, next: Next
     const bearerToken = req.headers.authorization?.split(' ')[1];
     const cookieToken = req.cookies?.token as string | undefined;
     const token = bearerToken || cookieToken;
-    if (!token) return res.status(401).json({ error: 'No token provided' });
+    if (!token) {
+      void logAudit({ action: 'AUTH_DENIED_401', entityType: 'auth', entityId: req.originalUrl || req.path, changes: { reason: 'no_token' }, ...getRequestMeta(req) });
+      return res.status(401).json({ error: 'No token provided' });
+    }
 
     const decoded = jwt.verify(token, getJwtSecret()) as { userId: string };
     const user = await prisma.user.findUnique({
@@ -58,6 +62,7 @@ export const authMiddleware = async (req: AuthRequest, res: Response, next: Next
     });
 
     if (!user) {
+      void logAudit({ action: 'AUTH_DENIED_401', entityType: 'auth', entityId: decoded.userId || 'unknown', changes: { reason: 'user_not_found' }, ...getRequestMeta(req) });
       return res.status(401).json({ error: 'Invalid token' });
     }
 
@@ -71,6 +76,7 @@ export const authMiddleware = async (req: AuthRequest, res: Response, next: Next
       const isSetupRoute = req.originalUrl.startsWith('/api/auth/complete-initial-setup')
         || req.originalUrl.startsWith('/api/auth/me');
       if (!isSetupRoute) {
+        void logAudit({ userId: user.id, actorRole: user.role, action: 'ACCESS_DENIED_403', entityType: 'auth', entityId: req.originalUrl || req.path, changes: { reason: 'setup_incomplete' }, ...getRequestMeta(req) });
         return res.status(403).json({ error: 'Complete initial setup before continuing' });
       }
     }
@@ -87,6 +93,7 @@ export const authMiddleware = async (req: AuthRequest, res: Response, next: Next
       const headerDeptId = asHeaderValue(req.headers['x-department-id']);
       if (headerDeptId && headerDeptId !== 'all-departments') {
         if (!assignedDepartmentIds.includes(headerDeptId)) {
+          void logAudit({ userId: user.id, actorRole: req.userRole, departmentId: headerDeptId, action: 'ACCESS_DENIED_403', entityType: 'department', entityId: headerDeptId, changes: { reason: 'unassigned_department', path: req.originalUrl || req.path }, ...getRequestMeta(req) });
           return res.status(403).json({ error: 'Access denied for selected department' });
         }
         req.departmentId = headerDeptId;
@@ -98,10 +105,12 @@ export const authMiddleware = async (req: AuthRequest, res: Response, next: Next
         setAllAssignedDepartments(req, assignedDepartmentIds);
       }
     } else {
+      void logAudit({ userId: user.id, actorRole: req.userRole, action: 'ACCESS_DENIED_403', entityType: 'auth', entityId: req.originalUrl || req.path, changes: { reason: 'unknown_role' }, ...getRequestMeta(req) });
       return res.status(403).json({ error: 'Access denied' });
     }
     next();
   } catch (error) {
+    void logAudit({ action: 'AUTH_DENIED_401', entityType: 'auth', entityId: req.originalUrl || req.path, changes: { reason: 'invalid_token' }, ...getRequestMeta(req) });
     return res.status(401).json({ error: 'Invalid token' });
   }
 };
@@ -147,6 +156,16 @@ export const adminMiddleware = (req: AuthRequest, res: Response, next: NextFunct
   if (req.userRole === 'admin' || req.userRole === 'superadmin') {
     next();
   } else {
+    void logAudit({
+      userId: req.userId,
+      actorRole: req.userRole,
+      departmentId: req.departmentId ?? null,
+      action: 'ACCESS_DENIED_403',
+      entityType: 'admin_route',
+      entityId: req.originalUrl || req.path,
+      changes: { reason: 'admin_required' },
+      ...getRequestMeta(req),
+    });
     return res.status(403).json({ error: 'Access denied' });
   }
 };
