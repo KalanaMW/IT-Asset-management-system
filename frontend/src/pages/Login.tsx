@@ -1,7 +1,7 @@
 import { useState, useEffect } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { authApi } from '@/services/api';
-import { validateEmail, validatePassword } from '@/utils/validation';
+import { validateEmail, validatePassword, PASSWORD_POLICY_MSG } from '@/utils/validation';
 import { useTheme } from '@/contexts/ThemeContext';
 
 type ServerStatus = 'checking' | 'online' | 'offline';
@@ -25,11 +25,10 @@ export default function Login() {
         const response = await authApi.ensureSuperadmin();
         setServerStatus('online');
         if (!response.data.exists && response.data.created) {
-          const email = response.data.email || 'admin@ims.local';
-          const password = response.data.temporaryPassword;
-          setSetupMessage(password
-            ? `Temporary superadmin created. Please login with ${email} / ${password} and complete setup immediately.`
-            : response.data.message || 'Temporary superadmin created. Complete setup immediately.');
+          setSetupMessage(
+            response.data.message ||
+              'Temporary superadmin created. Retrieve credentials from server provisioning logs and complete setup immediately.',
+          );
         }
       } catch (err: any) {
         if (err?.isOffline) {
@@ -55,7 +54,7 @@ export default function Login() {
     else if (!validateEmail(formData.email)) errs.push('Invalid email format');
 
     if (!formData.password) errs.push('Password is required');
-    else if (!validatePassword(formData.password)) errs.push('Password must be at least 6 characters');
+    else if (!validatePassword(formData.password)) errs.push(PASSWORD_POLICY_MSG);
 
     if (errs.length > 0) { setErrors(errs); return; }
 

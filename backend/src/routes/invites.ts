@@ -4,6 +4,7 @@ import { authMiddleware, AuthRequest } from '../middleware/auth';
 import crypto from 'crypto';
 import bcrypt from 'bcryptjs';
 import { validatePassword } from '../utils/passwordPolicy';
+import { claimInviteAtomically } from '../utils/inviteHelper';
 
 const router = Router();
 
@@ -125,46 +126,42 @@ router.post('/redeem', async (req: Request, res: Response, next: NextFunction) =
     const pwError = validatePassword(password);
     if (pwError) return res.status(400).json({ error: pwError });
 
-    // Validate and check invite
-    const invite = await prisma.inviteCode.findUnique({ where: { code } });
-    if (!invite) return res.status(404).json({ error: 'Invalid invite code' });
-    if (invite.usedAt) return res.status(400).json({ error: 'Invite already used' });
-    if (new Date() > invite.expiresAt) return res.status(400).json({ error: 'Invite expired' });
-
-    // Check if email already exists
-    const existingUser = await prisma.user.findUnique({ where: { email } });
-    if (existingUser) {
-      return res.status(400).json({ error: 'Email already registered' });
-    }
-
-    // Hash password
+    // Hash password before opening transaction
     const hashedPassword = await bcrypt.hash(password, 10);
 
-    // Create user with invite role
-    const user = await prisma.user.create({
-      data: {
-        name,
-        email,
-        passwordHash: hashedPassword,
-        role: invite.role as 'admin' | 'staff',
-        initialSetupComplete: true,
-      },
-    });
+    // Policy 4.5: Atomic single-use invite redemption + user creation inside a single transaction
+    const user = await prisma.$transaction(async (tx) => {
+      const existingUser = await tx.user.findUnique({ where: { email } });
+      if (existingUser) {
+        throw Object.assign(new Error('Email already registered'), { status: 400 });
+      }
 
-    // Mark invite as used
-    await prisma.inviteCode.update({
-      where: { id: invite.id },
-      data: {
-        usedAt: new Date(),
-        usedBy: user.id,
-      },
+      const claimed = await claimInviteAtomically(tx, code, 404);
+
+      const created = await tx.user.create({
+        data: {
+          name,
+          email,
+          passwordHash: hashedPassword,
+          role: claimed.role as 'admin' | 'staff',
+          initialSetupComplete: true,
+        },
+      });
+
+      await tx.inviteCode.update({
+        where: { id: claimed.id },
+        data: { usedBy: created.id },
+      });
+
+      return created;
     });
 
     res.status(201).json({
       message: 'Account created successfully',
       user: { id: user.id, name: user.name, email: user.email, role: user.role },
     });
-  } catch (error) {
+  } catch (error: any) {
+    if (error?.status) return res.status(error.status).json({ error: error.message });
     next(error);
   }
 });

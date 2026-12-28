@@ -14,6 +14,11 @@ export const adminUser = {
 
 export const DEPT = 'dept-1';
 
-export function sign(userId: string, role: string) {
-  return jwt.sign({ userId, role }, JWT_SECRET, { expiresIn: '1h' });
+export function sign(userId: string, role: string, tv = 0) {
+  return jwt.sign({ userId, role, tv }, JWT_SECRET, {
+    algorithm: 'HS256',
+    expiresIn: '1h',
+    issuer: 'ims-api',
+    audience: 'ims-web',
+  });
 }

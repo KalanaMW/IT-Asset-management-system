@@ -15,6 +15,10 @@ export const validateStock = (stock: number): boolean => {
   return Number.isInteger(stock) && stock >= 0;
 };
 
+export const STRONG_PASSWORD_RE = /^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)[a-zA-Z\d@$!%*?&]{8,}$/;
+export const PASSWORD_POLICY_MSG =
+  'Password must be at least 8 characters with uppercase, lowercase, and a number';
+
 export const validatePassword = (password: string): boolean => {
-  return password.length >= 6;
+  return password.length <= 128 && STRONG_PASSWORD_RE.test(password);
 };
